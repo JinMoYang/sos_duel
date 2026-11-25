@@ -1823,14 +1823,15 @@ class MeasurementActivity : AppCompatActivity() {
             sessionTag = "par_main_sense"),
         R.id.expMainDark to LapPreset("main (parallel), dark", PAR_MAIN_PLAN, 1, lighting = "dark",
             sessionTag = "par_main_sense"),
-        // Check tab: Duel's two modes, one 3-lap run each (spec 7, track part).
-        R.id.expTrackTest to LapPreset("track test", "duel2_trace:3,duel2_every:3", 1),
-        // Check tab: when to spend the additional exposures, dim and dark (see VERIFY_E_PLAN).
-        R.id.expVerifyDim to LapPreset("verify trace / every frame, dim", VERIFY_E_PLAN, 1, lighting = "dim",
-            sessionTag = "addl_every_verify"),
-        R.id.expVerifyDark to LapPreset("verify trace / every frame, dark", VERIFY_E_PLAN, 1, lighting = "dark",
-            sessionTag = "addl_every_verify"),
+        // Check tab (2026-11-12): the alignment A/B, one minute of sense with every output summed
+        // and each sum aligned again on the 10-29 tile subset (MeasurementController.runSense alignAb).
+        R.id.expTrackTest to LapPreset("align A/B, bright", run = "sense_ab", cap = 600, delayS = 5, lighting = "bright"),
+        R.id.expVerifyDim to LapPreset("align A/B, dim", run = "sense_ab", cap = 600, delayS = 5, lighting = "dim"),
+        R.id.expVerifyDark to LapPreset("align A/B, dark", run = "sense_ab", cap = 600, delayS = 5, lighting = "dark"),
         R.id.expReadNoise to LapPreset("read noise", run = "readnoise"),
+        // Check tab (2026-11-12): one minute of sense as in the Main tab (sum after a trace only),
+        // recording which cores its threads ran on (runSense coreLog).
+        R.id.expSenseCore to LapPreset("sense, core record", run = "sense_core", cap = 600, delayS = 5),
         // Old tab: the v3 experiments' steps (2026-10-15/16).
         R.id.expStatic to LapPreset("question 1, still", run = "collect55_ab", cap = 30),
         R.id.expLimo to LapPreset("questions 1+2, Limo", LIMO_ROUND, 4),
@@ -1919,6 +1920,8 @@ class MeasurementActivity : AppCompatActivity() {
             "addl_3_merge_every" -> "check: key + 3 more every frame, merged"
             "addl_3_sep_every" -> "proposed: key + up to 3 more every frame, separate"
             "sense" -> "proposed: sense (11-03), key + aligned sum after a trace"
+            "sense_ab" -> "align A/B: sense, every output summed, two alignments"
+            "sense_core" -> "sense (Main tab form) with the core record"
             "fixed_1600_240" -> "reference: fixed 1600 · 1/240"
             "nae" -> "baseline: Neural-AE"
             "prop_c" -> "baseline: Sense-well"
@@ -2217,18 +2220,26 @@ class MeasurementActivity : AppCompatActivity() {
         // The proposed method of 2026-11-03 (MeasurementController.runSense): key = the newest read,
         // key + aligned 2-read sum after a key trace. Desk tests, once then forgotten:
         // --ez sense_every true (every output detects the sum), --ei addl_start_cell c.
-        if (cmd == "sense") {
+        // sense_ab (the Check tab's A/B buttons): sense with every output summed and the alignment A/B.
+        // sense_core (the Check tab's cores button): sense as in the Main tab, with the core record.
+        if (cmd == "sense" || cmd == "sense_ab" || cmd == "sense_core") {
             val curveFile = SENSE_CURVE_FILE
             val curve = runCatching {
                 HowToSense.Curve.parse(assets.open(curveFile).bufferedReader().use { it.readText() })
             }.getOrElse { post("sense needs assets/$curveFile: ${it.message}"); return }
             val cap = launchCollectFrames ?: presetRunCap ?: NO_FRAME_CAP
-            val every = intent?.getBooleanExtra("sense_every", false) == true
+            val every = cmd == "sense_ab" || intent?.getBooleanExtra("sense_every", false) == true
             intent?.removeExtra("sense_every")
             val forced = intent?.getIntExtra("addl_start_cell", -1)?.takeIf { it in 0 until 25 }
             intent?.removeExtra("addl_start_cell")
+            // --ez sense_align_ab true (once): also align each sum on the 10-29 tile subset, for the record.
+            val alignAb = cmd == "sense_ab" || intent?.getBooleanExtra("sense_align_ab", false) == true
+            intent?.removeExtra("sense_align_ab")
+            // --ez sense_core_log true (once): which cores the threads ran on (core_log.jsonl).
+            val coreLog = cmd == "sense_core" || intent?.getBooleanExtra("sense_core_log", false) == true
+            intent?.removeExtra("sense_core_log")
             start(cmd) { mc!!.runSense(curve, cap, ::post, ::showFrame, everyFrameSum = every,
-                startCellOverride = forced, curveFile = curveFile) }
+                startCellOverride = forced, curveFile = curveFile, alignAb = alignAb, coreLog = coreLog) }
             return
         }
         // The additional-exposure check: addl_0, addl_<extra>_merge | _sep (extra 1-5), the key

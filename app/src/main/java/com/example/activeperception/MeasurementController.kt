@@ -1786,7 +1786,16 @@ class MeasurementController(
                  /** Desk tests only: start at this lattice cell instead of the phone AE's. */
                  startCellOverride: Int? = null,
                  /** The asset [curve] came from, for the manifest. */
-                 curveFile: String = "") {
+                 curveFile: String = "",
+                 /** Measurement only (2026-11-12): after each output with an aligned sum, align the same
+                  *  two reads again on the 10-29 runAddl tile subset (the car prior's heaviest cells and
+                  *  the previous key's trace cells) and detect that sum too; align_ab.jsonl. The output
+                  *  is always the full-tile one. */
+                 alignAb: Boolean = false,
+                 /** Diagnostics only (2026-11-12): per output, the alignment, analysis, capture and camera
+                  *  threads' time on a core and waiting for one over the decode and the alignment, their
+                  *  last core, every core's clock; all threads at the start and the end. core_log.jsonl. */
+                 coreLog: Boolean = false) {
         val tfl = detector as? com.example.activeperception.acquire.TfliteYoloDetector
             ?: error("sense requires TfliteYoloDetector")
         require(!legacyCapture) { "sense runs on the repeating capture layer only" }
@@ -1822,6 +1831,13 @@ class MeasurementController(
                 "frame mean), before and after the move; and the RayNeo app's sum |key - moved read| / sum key " +
                 "(every 7th site); computed beside the detector, off the output path (resid_ms)")
             .put("curve_file", curveFile)
+            .put("align_ab", if (!alignAb) JSONObject.NULL else "after each aligned-sum output: the same reads " +
+                "aligned on the 10-29 tile subset (HowToSense.flowCells of the car prior + the previous key's " +
+                "trace cells) and that sum detected alone (B=1), off the output; align_ab.jsonl")
+            .put("core_log", if (!coreLog) JSONObject.NULL else "per output: the alignment pool's 4 threads, the " +
+                "analysis, capture and camera threads' time on a core / waiting for one (schedstat) over the decode " +
+                "and over the alignment, their last core, every core's clock (read before and after each window, " +
+                "outside dec_ms / align_ms); every thread of the app at the start and the end; core_log.jsonl")
             .put("curve_bins", JSONObject().put("blur", curve.blurLo.size).put("brightness", curve.brightLo.size))
             .put("curve", curve.note)
             .put("start", JSONObject().put("ae", ae?.json() ?: JSONObject.NULL)
@@ -1846,10 +1862,21 @@ class MeasurementController(
         raw.armNativeDecodeValidation()
         onStatus("warming FP16 GPU batches…")
         tfl.warmUpAllBatches()
-        val alignPool = Executors.newFixedThreadPool(4)
+        // coreLog: the pool's threads report their ids (named, otherwise as the default factory makes them).
+        val alignTids = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val alignSeq = java.util.concurrent.atomic.AtomicInteger()
+        val alignPool = if (!coreLog) Executors.newFixedThreadPool(4) else Executors.newFixedThreadPool(4) { r ->
+            val i = alignSeq.getAndIncrement()
+            Thread({ alignTids["align$i"] = android.os.Process.myTid(); r.run() }, "sense-align-$i").apply {
+                isDaemon = false; priority = Thread.NORM_PRIORITY
+            }
+        }.also { (it as java.util.concurrent.ThreadPoolExecutor).prestartAllCoreThreads() }
         val chooseLead = Executors.newSingleThreadExecutor()
         val chooser = Executors.newSingleThreadExecutor()
         val residPool = Executors.newSingleThreadExecutor()
+        val analysisTid = android.os.Process.myTid()
+        val capTid = java.util.concurrent.atomic.AtomicInteger(-1)
+        var core: CoreLog? = null
 
         /** A read in the ring: the camera's buffer until an output takes (decodes) it, or decoded
          *  on arrival under [decodeAll]; released unread when it falls out of the ring. */
@@ -1873,6 +1900,7 @@ class MeasurementController(
                 android.hardware.camera2.CameraDevice.TEMPLATE_STILL_CAPTURE, label = c, deferDecode = lazyDecode)
         }
         val capThread = Thread({
+            capTid.set(android.os.Process.myTid())
             try {
                 while (capturing.get() && running) {
                     val read = if (lazyDecode) raw.pollRepeatingPending(50)?.let { Read(it.pending.timestamp, it.label, null, it.pending) }
@@ -1925,6 +1953,8 @@ class MeasurementController(
 
         val prior = CarPrior()
         var prevTrace = false
+        /** The previous key's trace cells (picture grid): the 10-29 tile subset's second part (alignAb). */
+        var prevTraceCells = BooleanArray(HowToSense.N)
         var lastUsed = 0L
         try {
             requestCell(cell.get())
@@ -1932,6 +1962,18 @@ class MeasurementController(
             var f = 0
             var tick = now()
             while (running && f < maxFrames && capError.get() == null) {
+                if (coreLog && core == null && capTid.get() > 0 && alignTids.size == 4) {
+                    val th = linkedMapOf<String, Int>()
+                    for (i in 0 until 4) alignTids["align$i"]?.let { th["align$i"] = it }
+                    th["analysis"] = analysisTid
+                    capTid.get().takeIf { it > 0 }?.let { th["capture"] = it }
+                    CoreLog.findTid("RayNeo-CameraRe")?.let { th["camera_result"] = it }
+                    CoreLog.findTid("RayNeo-RawImage")?.let { th["camera_image"] = it }
+                    core = CoreLog(th)
+                    logger.jsonl("core_log", JSONObject().put("record", "start").put("tracked", core!!.tidsJson())
+                        .put("cpus", CoreLog.cpus()).put("freq_mhz", CoreLog.freqsMhz()).put("threads", CoreLog.allThreads()))
+                }
+                val cl = core
                 // ---- the output clock: ADDL_PERIOD_MS after the previous output started, at once
                 // when that one overran (lateMs: by how much).
                 val lead = tick - now()
@@ -1967,10 +2009,12 @@ class MeasurementController(
                 }
                 if (reads.isEmpty()) break
                 // Undecoded picks: decode them now, together.
+                val cs0 = cl?.snap()
                 val tDec = now()
                 if (lazyDecode) reads.map { r -> alignPool.submit { r.take() } }.forEach { it.get() }
                 val rawDecMs = ms(tDec)
                 val waitMs = ms(t0)
+                val cs1 = cl?.snap(); val cc1 = cl?.cores()
                 // [reads] is in sensor-time order: the key is the last, the read before it the first.
                 lastUsed = reads.last().ts
                 val key = reads.last()
@@ -1992,16 +2036,26 @@ class MeasurementController(
                 var motion: Array<DoubleArray>? = null
                 val gapNs = prev?.let { key.meta.timestamp - (it.meta.timestamp + it.meta.appliedExpUs * 1_000L) }
                 val gapFree = gapNs != null && gapNs <= SENSE_GAPFREE_NS
+                var pyrMs = Double.NaN; var stepMs = Double.NaN; var moveMs = Double.NaN
                 if (prev != null && gapFree) movedPrev = prev.frame
                 else if (prev != null) {
                     val pf = prev.frame
                     pyrKey = BurstAlign.pyramid(kf.bayer, kf.width, kf.height, alignPool)
                     pyrPrev = BurstAlign.pyramid(pf.bayer, pf.width, pf.height, alignPool)
+                    pyrMs = ms(tA); val tStep = now()
                     motion = BurstAlign.step(pyrKey, pyrPrev, alignPool)
+                    stepMs = ms(tStep); val tMove = now()
                     movedPrev = RawFrame(BurstAlign.moveBack(pf.bayer, pf.width, pf.height, motion, alignPool),
                         pf.width, pf.height, pf.cfaPattern, pf.maxDn, pf.sensorOrientation, pf.whiteBalance, pf.cameraToSrgb)
+                    moveMs = ms(tMove)
                 }
                 val alignMs = ms(tA)
+                val cs2 = cl?.snap(); val cc2 = cl?.cores(); val fq2 = if (cl != null) CoreLog.freqsMhz() else null
+                // alignAb: the 10-29 subset as it stood when this sum was made (prior before this output).
+                val subsetCells = if (alignAb && motion != null) {
+                    val heavy = HowToSense.flowCells(prior.prior())
+                    BooleanArray(HowToSense.N) { heavy[it] || prevTraceCells[it] }
+                } else null
                 val tracked = motion?.count { it[2] > 0 } ?: 0
 
                 // ---- 3. images: lane 0 the key alone, lane 1 the sum.
@@ -2061,6 +2115,14 @@ class MeasurementController(
                     b[2] * mp0.scale + mp0.padX, b[3] * mp0.scale + mp0.padY - top)
                 prior.addOutput(union.map { toPic(it.box) })
                 val wPrior = prior.prior(); val szPrior = prior.sizes(); val nPrior = prior.frames
+                prevTraceCells = BooleanArray(HowToSense.N).also { cells ->
+                    for (t in per[0].weak) {
+                        val b = toPic(t.box)
+                        for (gy in maxOf(0, (b[1] / HowToSense.CS).toInt())..minOf(HowToSense.GY - 1, (b[3] / HowToSense.CS).toInt()))
+                            for (gx in maxOf(0, (b[0] / HowToSense.CS).toInt())..minOf(HowToSense.GX - 1, (b[2] / HowToSense.CS).toInt()))
+                                cells[gy * HowToSense.GX + gx] = true
+                    }
+                }
                 val gyro = gyroWindow.mean(key.meta.timestamp, key.meta.timestamp + key.meta.appliedExpUs * 1_000L)
                 val fIdx = f; val keyTs = key.meta.timestamp
                 chooser.submit {
@@ -2166,11 +2228,71 @@ class MeasurementController(
                     formMs, inferMs, totalMs, outDets, path, tieBreak = kind, applyBoost = false,
                     captureMs = waitMs, writeDetsLine = false, metaOverride = key.meta)
                 runCatching { onFrame(bmp, src.detectionsForTensorPreview(outDets, tensor, 0), iso, Duel.SHUTTERS_US[sIdx]) }
+                // ---- coreLog: this output's decode and alignment windows.
+                if (cl != null && cs0 != null && cs1 != null && cs2 != null && cc1 != null && cc2 != null) {
+                    fun num(x: Double): Any = if (x.isNaN()) JSONObject.NULL else Math.round(x * 100) / 100.0
+                    logger.jsonl("core_log", JSONObject().put("record", "output").put("frame", f)
+                        .put("key_ts", key.meta.timestamp).put("n_images", n).put("aligned", motion != null)
+                        .put("gap_free", movedPrev != null && motion == null)
+                        .put("dec_ms", num(rawDecMs)).put("align_ms", num(alignMs)).put("pyramid_ms", num(pyrMs))
+                        .put("step_ms", num(stepMs)).put("move_ms", num(moveMs))
+                        .put("dec", cl.window(cs0, cs1)).put("align", cl.window(cs1, cs2))
+                        .put("cores_after_dec", cl.coresJson(cc1)).put("cores_after_align", cl.coresJson(cc2))
+                        .put("freq_mhz", fq2))
+                }
+                // ---- alignAb: the same reads on the 10-29 tile subset, after the output.
+                if (subsetCells != null && pyrKey != null && pyrPrev != null && motion != null && prev != null) {
+                    val orient = (kf.sensorOrientation % 360 + 360) % 360
+                    val tiles = when (orient) {
+                        0 -> subsetCells
+                        180 -> BooleanArray(HowToSense.N) { subsetCells[HowToSense.N - 1 - it] }
+                        else -> null
+                    }
+                    val pf = prev.frame
+                    val tSs = now()
+                    val mvSub = BurstAlign.step(pyrKey, pyrPrev, alignPool, tiles)
+                    val stepSubMs = ms(tSs); val tMs = now()
+                    val movedSub = RawFrame(BurstAlign.moveBack(pf.bayer, pf.width, pf.height, mvSub, alignPool),
+                        pf.width, pf.height, pf.cfaPattern, pf.maxDn, pf.sensorOrientation, pf.whiteBalance, pf.cameraToSrgb)
+                    val moveSubMs = ms(tMs)
+                    // Tiles whose whole-quad shift differs (moveBack rounds half-quad px x 2).
+                    val shiftDiffer = motion.indices.count { t ->
+                        Math.round(motion[t][0] * 2) != Math.round(mvSub[t][0] * 2) ||
+                            Math.round(motion[t][1] * 2) != Math.round(mvSub[t][1] * 2)
+                    }
+                    val subTensor = src.formLanesTensor(listOf(listOf(kf, movedSub)), doubleArrayOf(ratio))
+                    val detsSub = tfl.detectTensorBatchAllClasses(subTensor.batch)[0]
+                    val perSub = V.perImage(detsSub.filter { it.confidence >= V.WEAK_LO }.map { d ->
+                        V.D(d.confidence.toDouble(), DoubleArray(4) { d.xyxy[it].toDouble() }, d.classId)
+                    })
+                    val unionSub = V.nms(per[0].out + perSub.out, V.PLACE_IOU)
+                    fun boxes(ds: List<Detection>) = JSONArray().also { a ->
+                        for (d in ds) if (d.confidence >= 0.01f) a.put(JSONObject()
+                            .put("xyxy", jsonBox(DoubleArray(4) { d.xyxy[it].toDouble() }))
+                            .put("conf", d.confidence.toDouble()).put("class", d.classId))
+                    }
+                    logger.jsonl("align_ab", JSONObject().put("frame", f).put("key_ts", key.meta.timestamp)
+                        .put("iso", iso).put("shutter_us", Duel.SHUTTERS_US[sIdx]).put("orientation", orient)
+                        .put("subset_tiles", tiles?.count { it } ?: JSONObject.NULL)
+                        .put("tracked_full", motion.count { it[2] > 0 }).put("tracked_subset", mvSub.count { it[2] > 0 })
+                        .put("pyramid_ms", pyrMs).put("step_full_ms", stepMs).put("move_full_ms", moveMs)
+                        .put("step_subset_ms", stepSubMs).put("move_subset_ms", moveSubMs)
+                        .put("tiles_shift_differ", shiftDiffer)
+                        .put("moved_diff", rawResidual(movedPrev!!.bayer, movedSub.bayer))
+                        .put("n_out_full", union.size).put("n_out_subset", unionSub.size)
+                        .put("key_out", per[0].out.size).put("sum_out_full", per[1].out.size)
+                        .put("sum_out_subset", perSub.out.size)
+                        .put("dets_sum_full", boxes(dets[1])).put("dets_sum_subset", boxes(detsSub)))
+                }
                 onStatus("$name f=$f $kind ISO$iso 1/${HowToSense.DENS[sIdx]} out=${outDets.size} " +
                     "${"%.0f".format(totalMs)}ms")
                 f++
             }
         } finally {
+            if (coreLog) runCatching {
+                logger.jsonl("core_log", JSONObject().put("record", "end").put("freq_mhz", CoreLog.freqsMhz())
+                    .put("threads", CoreLog.allThreads()))
+            }
             capturing.set(false)
             // The chooser may still replace the repeating request: let it finish first.
             chooser.shutdown()
