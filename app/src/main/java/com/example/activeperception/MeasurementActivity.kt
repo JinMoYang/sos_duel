@@ -178,7 +178,16 @@ class MeasurementActivity : AppCompatActivity() {
      *  round-trip distributions can be collected from any scene — the router stays silent
      *  on detection-free lab scenes. router.csv still records the real decisions, so
      *  offline analysis can separate force-sent frames from would-have-sent ones. */
-    private val offloadAll by lazy { intent.getBooleanExtra("offload_all", false) }
+    private val offloadAllExtra by lazy { intent.getBooleanExtra("offload_all", false) }
+    /** auto_collect's send toggle (2026-11-27, on by default, kept across launches): every output
+     *  of the compared methods is sent to [DEFAULT_SEND_URL] and recorded (offload_log.csv,
+     *  cloud_dets.jsonl); the reply never changes the output. */
+    private val sendPrefs by lazy { getSharedPreferences("sos_send", MODE_PRIVATE) }
+    private var sendOn: Boolean
+        get() = sendPrefs.getBoolean("send_on", true)
+        set(v) { sendPrefs.edit().putBoolean("send_on", v).apply() }
+    private val offloadAll: Boolean get() = offloadAllExtra || sendOn
+    private val DEFAULT_SEND_URL = "http://147.46.244.63:8000"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -961,7 +970,7 @@ class MeasurementActivity : AppCompatActivity() {
 
         // Snapshot every UI option before asynchronous preload/learning begins.
         val offUrl = (if (offloadCheck.isChecked) offloadUrl.text.toString().trim().ifBlank { null }
-                      else null) ?: intent.getStringExtra("server_url")
+                      else null) ?: intent.getStringExtra("server_url") ?: if (sendOn) DEFAULT_SEND_URL else null
         val offRegime = (offloadRegime.selectedItem?.toString() ?: "clear").ifBlank { "clear" }
         val selectConf = confThreshSpinner.selectedItem?.toString()?.toFloatOrNull() ?: 0.25f
         displayConfThreshold = selectConf
@@ -1311,6 +1320,14 @@ class MeasurementActivity : AppCompatActivity() {
         findViewById<Button>(R.id.driveToExp).setOnClickListener { expPanel.visibility = View.VISIBLE }
         findViewById<Button>(R.id.expClose).setOnClickListener { expPanel.visibility = View.GONE }
         for ((t, _) in EXP_TABS) findViewById<Button>(t).setOnClickListener { showExpTab(t) }
+        findViewById<Button>(R.id.expSendToggle)?.let { b ->
+            fun paint() {
+                b.text = if (sendOn) "send ON" else "send OFF"
+                b.setTextColor(if (sendOn) 0xFF66BB6A.toInt() else 0xFF9E9E9E.toInt())
+            }
+            paint()
+            b.setOnClickListener { sendOn = !sendOn; paint(); post(if (sendOn) "send ON -> $DEFAULT_SEND_URL" else "send OFF") }
+        }
         showExpTab(R.id.expTabMain)
         // Limo speed picked: survives launches (it changes between days, not runs); from adb,
         // `--es limo_speed slow|avg|fast` picks it the same way.
@@ -2723,7 +2740,7 @@ class MeasurementActivity : AppCompatActivity() {
             != PackageManager.PERMISSION_GRANTED) { post("no camera permission"); return }
         // All View reads happen here, on the UI thread, before the worker starts.
         val offUrl = (if (offloadCheck.isChecked) offloadUrl.text.toString().trim().ifBlank { null }
-                      else null) ?: intent.getStringExtra("server_url")
+                      else null) ?: intent.getStringExtra("server_url") ?: if (sendOn) DEFAULT_SEND_URL else null
         val offRegime = (offloadRegime.selectedItem?.toString() ?: "clear").ifBlank { "clear" }
         val selectConf = (confThreshSpinner.selectedItem?.toString()?.toFloatOrNull()) ?: 0.25f
         displayConfThreshold = selectConf

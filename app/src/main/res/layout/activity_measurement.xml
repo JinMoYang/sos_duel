@@ -393,6 +393,18 @@
                     android:paddingLeft="2dp"
                     android:paddingRight="2dp"
                     android:textSize="17sp" />
+                <Button android:id="@+id/expSendToggle"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_weight="1.3"
+                    android:text="send ON"
+                    android:textAllCaps="false"
+                    android:maxLines="1"
+                    android:minWidth="0dp"
+                    android:paddingLeft="2dp"
+                    android:paddingRight="2dp"
+                    android:textSize="15sp" />
             </LinearLayout>
 
             <LinearLayout android:id="@+id/expRowMain"
