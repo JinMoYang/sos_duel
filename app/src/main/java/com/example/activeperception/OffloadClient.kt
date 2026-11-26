@@ -37,9 +37,14 @@ class OffloadClient(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-        // OkHttp runs at most 5 requests per host by default and queues the rest out of sight;
-        // allow as many as the in-flight cap so a request is on the wire when it is logged as sent.
+        // At most 32 requests on the wire; the rest wait in OkHttp's queue. Each request's
+        // holder (its tag) gets the moment its headers start going out (t_wire_ns).
         .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 32 })
+        .eventListener(object : okhttp3.EventListener() {
+            override fun requestHeadersStart(call: Call) {
+                call.request().tag(LongArray::class.java)?.let { if (it[0] == 0L) it[0] = android.os.SystemClock.elapsedRealtimeNanos() }
+            }
+        })
         .build()
     private val octet = "application/octet-stream".toMediaType()
 
@@ -47,7 +52,7 @@ class OffloadClient(
     /** Backpressure cap on outstanding requests (32 from 2026-11-27: every output is sent and
      *  recorded; a 1-5 s Wi-Fi stall on the Limo filled the old cap of 8 and dropped 4.6% of the
      *  outputs, now they wait and go late, with their own sent / received times; drops are logged). */
-    var maxInFlight = 32
+    var maxInFlight = 200
 
     private val logFile = File(logDir, "offload_log.csv")
     private val logLock = Any()
@@ -61,7 +66,7 @@ class OffloadClient(
         if (!logFile.exists()) logFile.writeText(
             "sent_epoch_ms,recv_epoch_ms,frame_id,current_frame,staleness," +
             "bytes,roundtrip_ms,server_ms,infer_ms,injected_ms,regime,n_cloud_det,ok," +
-            "method,read_ts_ns,t_output_ns,t_queued_ns,t_sent_ns,t_recv_ns,net_ms\n")
+            "method,read_ts_ns,t_output_ns,t_queued_ns,t_sent_ns,t_recv_ns,net_ms,t_wire_ns\n")
         if (!detsFile.exists()) detsFile.createNewFile()
         writeMeta()
     }
@@ -76,6 +81,8 @@ class OffloadClient(
             .put("read_timeout_s", 20)
             .put("connection_pool_max", 8)
             .put("use", "record only (2026-11-27): the reply never changes the method's output or timing")
+            .put("queue", "up to $maxInFlight outstanding, at most 32 on the wire; t_sent_ns = handed to the " +
+                "client, t_wire_ns = its headers started going out (after any wait in the queue)")
             .put("clock", "t_*_ns on SystemClock.elapsedRealtimeNanos, the clock of frames.csv, ticks.jsonl and " +
                 "the sensor timestamps (read_ts_ns); t_output_ns the output's decided time, t_queued_ns when the " +
                 "picture was handed over for JPEG encoding, t_sent_ns when the request was enqueued, t_recv_ns when " +
@@ -108,8 +115,10 @@ class OffloadClient(
      */
     fun offload(frameId: Int, jpeg: ByteArray, onResult: ((CloudResult) -> Unit)? = null,
                 meta: SendMeta? = null): Boolean {
+        val wire = LongArray(1)
         fun tail(tSent: Long, tRecv: Long, net: Double) = listOf(meta?.method ?: "", meta?.readTs ?: -1L,
-            meta?.tOutputNs ?: -1L, meta?.tQueuedNs ?: -1L, tSent, tRecv, if (net.isNaN()) "" else "%.2f".format(net))
+            meta?.tOutputNs ?: -1L, meta?.tQueuedNs ?: -1L, tSent, tRecv, if (net.isNaN()) "" else "%.2f".format(net),
+            if (wire[0] > 0L) wire[0] else "")
         if (inFlight.get() >= maxInFlight) {
             val now = android.os.SystemClock.elapsedRealtimeNanos()
             logRow(System.currentTimeMillis(), 0, frameId, currentFrame(), -1,
@@ -124,6 +133,7 @@ class OffloadClient(
             .url("$serverUrl/detect")
             .header("X-Frame-Id", frameId.toString())
             .header("X-Regime", regime)
+            .tag(LongArray::class.java, wire)
             .post(jpeg.toRequestBody(octet))
             .build()
         client.newCall(req).enqueue(object : Callback {
@@ -179,6 +189,7 @@ class OffloadClient(
                             .put("method", meta?.method ?: "").put("read_ts_ns", meta?.readTs ?: -1L)
                             .put("t_output_ns", meta?.tOutputNs ?: -1L).put("t_queued_ns", meta?.tQueuedNs ?: -1L)
                             .put("t_sent_ns", tSentNs).put("t_recv_ns", tRecvNs).put("net_ms", rtMs - srv)
+                            .put("t_wire_ns", if (wire[0] > 0L) wire[0] else org.json.JSONObject.NULL)
                             .put("bytes", jpeg.size)
                             .put("boxes", ba ?: JSONArray())
                             .put("confs", ca ?: JSONArray())
