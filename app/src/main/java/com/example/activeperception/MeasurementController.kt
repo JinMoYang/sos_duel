@@ -107,6 +107,15 @@ private const val ADDL_BURST = 3
 private const val ADDL_QUEUED = 3
 private const val ADDL_RING = 10
 private const val ADDL_PERIOD_MS = 100L
+/** SoS (deadline first, app request 2026-11-26), recorded in its manifests. */
+private const val SOS_VERSION = "2026-11-26: deadline first (key output at once; the second picture only if its " +
+    "predicted cost fits the slot, discarded if late), second cell by Em over the cells the key's reads reach " +
+    "(lambda, saturation inheritance, other-read candidate), no waiting for a setting switch"
+/** Second-picture cost start values, ms, per "path/k", until [SOS_COST_MIN] costs are in (desk estimates). */
+private val SOS_COST_START_MS = mapOf("digital/1" to 25.0, "other_read/1" to 35.0, "gapfree_sum/2" to 35.0,
+    "gapfree_sum/4" to 45.0, "aligned_sum/2" to 55.0, "aligned_sum/4" to 100.0)
+private const val SOS_COST_WINDOW = 20
+private const val SOS_COST_MIN = 5
 /** [MeasurementController.runSense]'s version: the app spec it follows (manifest, decisions.jsonl). */
 private const val SENSE_VERSION = "2026-11-04: key newest, key + 2-read sum after a key trace (aligned only across a gap), NMS union, CarPrior, choice off path"
 /** [MeasurementController.runSense]: reads at most this far apart (previous end to next start) are
@@ -191,6 +200,11 @@ class MeasurementController(
      *  frames.csv `idx`. Published by [logFrame] just before each onFrame callback so
      *  external listeners (OffloadClient) can tag their work with a joinable id. */
     @Volatile var lastFrameIdx: Int = -1; private set
+    /** The last output's method, its read's sensor time and its decided time (elapsedRealtimeNanos),
+     *  for the offload record (2026-11-27). */
+    @Volatile var lastOutputMethod: String = ""; private set
+    @Volatile var lastOutputReadTs: Long = -1L; private set
+    @Volatile var lastOutputNs: Long = -1L; private set
     @Volatile var lastRoutingDecision: RoutingDecision = RoutingDecision.KEEP_LOCAL; private set
 
     /** Per-pass totals for the post-run banner. Vehicle classes only — the detector already
@@ -276,6 +290,20 @@ class MeasurementController(
      *  the newest fresh read of a continuous stream; their decision rules are unchanged. Set by
      *  the activity before the run starts. */
     @Volatile var parallelCapture: Boolean = false
+    /** B (app request 2026-11-26 section 4): the output clock of the parallel structure, ms (the
+     *  baselines' parallel take, sense, SoS). Methods slower than B output when they finish, as
+     *  before. Set by the activity; recorded in the manifest. */
+    @Volatile var outputPeriodMs: Long = 100L
+    /** Tick record (section 3, [TickRecorder]): on for the runs the activity says. */
+    @Volatile var tickRecord: Boolean = false
+    /** Tick period, ms (default 100, independent of B). */
+    @Volatile var tickPeriodMs: Long = 100L
+    /** The running pass's tick record, if any. */
+    @Volatile private var ticks: TickRecorder? = null
+    private var tickFormer: ParallelRawCandidateSource? = null
+    /** A method with its own read ring (SoS) hands the tick record its newest read here; otherwise
+     *  the parallel stream's. */
+    @Volatile private var tickSourceOverride: TickRecorder.TickSource? = null
     /** A method with its own capture thread (runAddl, runBudgetProbe): parallel whatever
      *  [parallelCapture] says; only the manifest reads it. */
     private var ownCaptureThread = false
@@ -350,6 +378,16 @@ class MeasurementController(
         m.put("white_level", raw.maxDn)
         m.put("sync_max_latency", raw.syncMaxLatency)
         m.put("timestamp_source", raw.timestampSource)
+        m.put("request_templates", runCatching { JSONObject(raw.templateReport) }.getOrElse { JSONObject() })
+        m.put("output_period_ms", outputPeriodMs)
+        m.put("tick_record", if (!tickRecord) JSONObject.NULL else JSONObject().put("period_ms", tickPeriodMs)
+            .put("clock", "from the pass start (elapsedRealtimeNanos), independent of the method")
+            .put("photo", "the newest read that has reached the app at the tick, formed as the output pictures " +
+                "(one read, its own digital ratio, the 640 letterbox), JPEG quality 95; the output's own picture " +
+                "when it is the output's read; the previous tick's when it is the same read")
+            .put("output", "the newest output decided by the tick: every box (xyxy in the dets.jsonl box space, " +
+                "conf, cls), its time, the sensor timestamp of its read; settled 300 ms after the tick")
+            .put("file", "ticks.jsonl, img/tick_NNNNNN.jpg"))
         m.put("platform", platformTag)
         m.put("pairing", JSONObject()
             .put("drive_role", driveRole)
@@ -450,7 +488,7 @@ class MeasurementController(
         fun open(onStatus: (String) -> Unit) {
             raw.configureDecodeThreads(4)
             raw.startFastCapture()
-            if (parallelCapture) raw.startParallel(depth = parallelDepth)
+            if (parallelCapture) raw.startParallel(depth = parallelDepth, periodMs = outputPeriodMs)
             onStatus("warming FP16 GPU B=1/3/9…")
             tfl.warmUpAllBatches()
         }
@@ -612,7 +650,9 @@ class MeasurementController(
         /** False when the method writes its own, richer dets.jsonl line. */
         writeDetsLine: Boolean = true,
         /** The capture whose metadata the row describes, when it is not raw.lastMeta[0]. */
-        metaOverride: RawSensorCapturer.RawMeta? = null
+        metaOverride: RawSensorCapturer.RawMeta? = null,
+        /** False when the method hands its outputs to the tick record itself (SoS). */
+        publishTick: Boolean = true
     ) {
         // Published before the mode's onFrame callback fires, so listeners see the matching id.
         lastFrameIdx = idx
@@ -623,6 +663,16 @@ class MeasurementController(
         val aeIsoCol = if (aeIso < 0) "" else aeIso.toString()
         val aeExpCol = if (aeExpUs < 0) "" else aeExpUs.toString()
         val healthNow = health.sample()
+        lastOutputMethod = method
+        lastOutputReadTs = m?.timestamp ?: -1L
+        lastOutputNs = stepClock.decidedNs.takeIf { it > 0L } ?: StepClock.nowNs()
+        if (publishTick) ticks?.let { t ->
+            // The output's moment: its decided time when the method marks it, else now.
+            val tOut = stepClock.decidedNs.takeIf { it > 0L } ?: StepClock.nowNs()
+            t.publish(TickRecorder.Out(idx, tOut, m?.timestamp ?: -1L,
+                JSONArray().also { a -> dets.forEach { a.put(detJson(it)) } }, imgPath,
+                if (stepClock.decidedNs > 0L) "" else "time taken when logged (the method marks no decided time)"))
+        }
         logger.row("frames", listOf(
             idx, m?.timestamp ?: -1L, m?.frameNumber ?: -1L,
             "%.3f".format((System.currentTimeMillis() - passStartMs) / 1000.0),
@@ -1980,13 +2030,13 @@ class MeasurementController(
                 if (lead > 0) Thread.sleep(lead / 1_000_000, (lead % 1_000_000).toInt())
                 val t0 = now()
                 val lateMs = (t0 - tick) / 1e6
-                tick = t0 + ADDL_PERIOD_MS * 1_000_000L
+                tick = t0 + outputPeriodMs * 1_000_000L
                 stepClock.begin()
                 // ---- 1. reads: the newest at the requested setting, never used before (reads of
                 // another setting, booked before a switch, are passed over); after a trace, the
                 // newest two when two fit the window's sensor time.
                 val keyUs = Duel.SHUTTERS_US[cell.get() % 5]
-                val twoFit = (ADDL_PERIOD_MS / sensorHoldMs(keyUs)).toInt() >= 2
+                val twoFit = (outputPeriodMs / sensorHoldMs(keyUs)).toInt() >= 2
                 val traceUsed = prevTrace
                 val sum = twoFit && (traceUsed || everyFrameSum)
                 val kind = if (sum) "key+sum2" else "key"
@@ -2303,6 +2353,569 @@ class MeasurementController(
             runCatching { chooseLead.shutdownNow(); residPool.shutdownNow(); alignPool.shutdownNow() }
             runCatching { raw.stopFastCapture() }
             runCatching { src.shutdown() }
+        }
+        capError.get()?.let { onStatus("$name: capture stopped (${it.message})") }
+        endPass()
+    }
+
+    // ---------- SoS, deadline first (app request 2026-11-26) ----------
+
+    /**
+     * SoS with the deadline first (app request 2026-11-26). One slot every [outputPeriodMs] (B) from
+     * the first read. At the slot's start the newest read that has arrived — whatever its setting;
+     * no waiting for a switch to land — is the key: decoded (RAW saturation counted), formed, detected
+     * alone (B = 1), and output at once. If that key output has a hesitation (a vehicle box .05-.25 at
+     * IoU < .3 with every box >= .25), a second picture is chosen ([HowToSense.second]: the cells the
+     * key's reads reach, Em with lambda, saturation inheritance) and made only when the time left in
+     * the slot exceeds its predicted cost (p90 of this run's recent costs on the same path); the merged
+     * output (NMS .3 of the .25+ vehicle boxes) replaces the key output only if it is done before the
+     * slot ends, else it is discarded. Gap reads (1/240, 1/120) are aligned before they are added;
+     * gap-free reads (1/60, 1/30) are added as they are. The key setting (Key Exposure) is chosen after
+     * the slot's output on its own thread, as in [runSense]; the camera reads only the key setting.
+     */
+    fun runSos(curve: HowToSense.Curve, maxFrames: Int,
+               onStatus: (String) -> Unit,
+               onFrame: (Bitmap, List<Detection>, Int, Int) -> Unit = { _, _, _, _ -> },
+               /** Desk tests only: start at this lattice cell instead of the phone AE's. */
+               startCellOverride: Int? = null,
+               /** The asset [curve] came from, for the manifest. */
+               curveFile: String = "",
+               /** How much the key's and the second picture's detections move together (request §2-3). */
+               lambda: Double = 1.0,
+               /** Desk tests only (no hesitations indoors): look at a second picture after every key. */
+               everyFrameSecond: Boolean = false) {
+        val tfl = detector as? com.example.activeperception.acquire.TfliteYoloDetector
+            ?: error("sos requires TfliteYoloDetector")
+        require(!legacyCapture) { "sos runs on the repeating capture layer only" }
+        val name = "sos"
+        val lattice = Grid(gains = Duel.ISOS, exposuresUs = Duel.SHUTTERS_US, digitalBoost = 1.0)
+        val ceil = v2AnalogCeil()
+        val periodNs = outputPeriodMs * 1_000_000L
+        val ae = if (startCellOverride != null) null else meterAeStart(onStatus)
+        val (g0, s0) = lattice.indices(startCellOverride
+            ?: if (ae != null) nearestCell(lattice, ae.iso, ae.expUs) else lattice.cell(2, 2))
+        val cell = java.util.concurrent.atomic.AtomicInteger(HowToSense.cell(g0, s0))
+        ownCaptureThread = true
+        startPass(name, isGtReference = false, methodParams = JSONObject()
+            .put("mode", name).put("version", SOS_VERSION)
+            .put("slot", "one slot every B = $outputPeriodMs ms from the first read; the key output at once, " +
+                "the second picture's merged output replaces it only if done before the slot ends (late: discarded)")
+            .put("key", "the newest read that has arrived at the slot's start, whatever its setting (no waiting " +
+                "for a setting switch to land); decoded with its RAW saturation counted; detected alone (B = 1)")
+            .put("look", "the key output has a vehicle box conf ${V.WEAK_LO}-${V.OUT_THR} at IoU < ${V.PLACE_IOU} " +
+                "with every box >= ${V.OUT_THR}" + if (everyFrameSecond) " (desk: every key)" else "")
+            .put("every_frame_second", everyFrameSecond)
+            .put("second_choice", "HowToSense.second: cells the key read and the reads before it at its setting " +
+                "reach (shutter +0..2 steps = k 1, 2, 4 reads; any ISO; not the key's cell) and one other read at " +
+                "the key's cell; P = curve(blur, brightness) x clip factor with brightness of the cell, blur k=1 key " +
+                "read, gap-free sum k x key, aligned sum one key read (+0: the residual term is not measured), clip " +
+                "+ the key read's RAW-saturated share when the cell's exposure is < ${HowToSense.CLIP} of the key's; " +
+                "Em = A + lambda M + (1 - lambda) I (digital k = 1 at lambda 1); the pick (2026-11-27): the largest " +
+                "Em among the candidates the reads reach, that add value (Em > A) and whose predicted cost fits the " +
+                "time left; ties to larger k")
+            .put("lambda", lambda)
+            .put("second_make", "k = 1: the key read at digital ratio target ISO / the key's analog ISO; sums: the " +
+                "newest k reads at the key's setting, gap-free (end-to-start <= ${SENSE_GAPFREE_NS / 1e6} ms) added as " +
+                "they are, gap reads moved onto the key (BurstAlign, all tiles) then added; other read: decoded and " +
+                "formed at the key's ratio, detected alone; sum -> demosaic -> downscale -> digital -> one clip -> sRGB")
+            .put("second_cost", "predicted (2026-11-27) from parts measured all the time, each the p90 of its last " +
+                "$SOS_COST_WINDOW: decode (key, every slot), one alignment step (every aligned sum's time / (k - 1), " +
+                "and a warm-up alignment), forming and detecting (key and second); digital = form + det; other read " +
+                "and gap-free sum = dec + form + det; aligned k-sum = dec + (k - 1) x step + form + det; + 2 ms. " +
+                "Start values before any sample: dec 12, step 25, form 6, det 16 ms. The pick needs predicted < time " +
+                "left; abandoned before the alignment or the detection when the rest no longer fits")
+            .put("raw_saturation", "RAW pixels >= white level over a ${RawFrame.SAT_BX} x ${RawFrame.SAT_BY} sensor " +
+                "grid (native count of every pixel), placed on the picture grid by bin centre")
+            .put("union", "boxes >= ${V.OUT_THR} of the key and the second picture, highest first, NMS IoU ${V.PLACE_IOU}")
+            .put("key_rule", "as sense: How-to-Sense on the key picture, gyro curve, one read's blur, car prior; " +
+                "chosen after the slot's output on its own thread, applied at once (the repeating request is replaced)")
+            .put("request_template", "PREVIEW (as the baselines' parallel stream)")
+            .put("warm_up", "before the first slot, off the clock: one decode, formation, detection, statistics " +
+                "and alignment on the first two reads (not an output)")
+            .put("stats", "the key picture's statistics on the alignment pool beside the key detection, four bands")
+            .put("curve_file", curveFile)
+            .put("curve_bins", JSONObject().put("blur", curve.blurLo.size).put("brightness", curve.brightLo.size))
+            .put("curve", curve.note)
+            .put("start", JSONObject().put("ae", ae?.json() ?: JSONObject.NULL)
+                .put("iso", Duel.ISOS[g0]).put("shutter_us", Duel.SHUTTERS_US[s0]))
+            .put("analog_ceiling", ceil)
+            .put("detector", "yolov8n tflite, every COCO class decoded (per-class NMS); vehicle boxes used")
+            .put("saved_jpeg", "key and second picture: the 640 detector input, quality 95"))
+        logger.csv("sos_frames", listOf("slot", "frame", "slot_start_ns", "slot_end_ns", "late_start_ms", "key_ts",
+            "key_iso", "key_shutter_us", "req_iso", "req_shutter_us", "switching", "t_key_out_ns", "t_final_ns",
+            "key_dec_ms", "key_form_ms", "key_infer_ms", "key_out_ms", "n_out_key", "n_weak_key", "look", "status",
+            "reason", "path", "c_iso", "c_shutter_us", "k", "digital", "lambda", "em", "a", "m", "i", "predicted_ms",
+            "predicted_from", "remaining_ms", "actual_ms", "sec_dec_ms", "sec_align_ms", "sec_form_ms", "sec_infer_ms",
+            "union_ms", "n_out_final", "n_out_second_only", "reads_avail", "gap_ms", "raw_max", "raw_sat_cell_max", "note"))
+        logger.csv("sense_choices", listOf("idx", "key_ts", "t_start", "stats_wait_ms", "choose_ms", "rule",
+            "moved", "to_iso", "to_shutter_us", "e_gain", "threshold", "speed_median", "prior_outputs"))
+        val src = ParallelRawCandidateSource(grid, raw,
+            colorPipeline = ColorPipeline.ORIGINAL_GAIN_SRGB, burstWindow = BurstWindow.FIRST_N)
+        val src2 = ParallelRawCandidateSource(grid, raw,
+            colorPipeline = ColorPipeline.ORIGINAL_GAIN_SRGB, burstWindow = BurstWindow.FIRST_N)
+        raw.configureDecodeThreads(4)
+        raw.startFastCapture()
+        raw.armNativeDecodeValidation()
+        onStatus("warming FP16 GPU batches…")
+        tfl.warmUpAllBatches()
+        val alignPool = Executors.newFixedThreadPool(4)
+        val chooseLead = Executors.newSingleThreadExecutor()
+        val chooser = Executors.newSingleThreadExecutor()
+
+        /** A read in the ring: the camera's buffer until it is decoded (once: the slot and the tick
+         *  record share it); released unread when it falls out of the ring. */
+        class Read(val ts: Long, val cell: Int, val expUs: Long, val pending: RawSensorCapturer.PendingRead) {
+            @Volatile private var d: Pair<RawFrame, RawSensorCapturer.RawMeta>? = null
+            @Volatile var taken = false
+            val frame: RawFrame get() = d!!.first
+            val meta: RawSensorCapturer.RawMeta get() = d!!.second
+            fun take() { synchronized(this) { if (d == null) d = pending.decode(satCount = true) } }
+            fun release() { if (!taken && d == null) pending.close() }
+        }
+        val ring = ArrayDeque<Read>()
+        val lock = java.lang.Object()
+        val capturing = java.util.concurrent.atomic.AtomicBoolean(true)
+        val capError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        fun requestCell(c: Int) {
+            cell.set(c)
+            raw.setRepeating(Duel.SHUTTERS_US[c % 5], minOf(Duel.ISOS[c / 5], ceil),
+                android.hardware.camera2.CameraDevice.TEMPLATE_PREVIEW, label = c, deferDecode = true)
+        }
+        val capThread = Thread({
+            try {
+                while (capturing.get() && running) {
+                    val p = raw.pollRepeatingPending(50) ?: continue
+                    val read = Read(p.pending.timestamp, p.label, p.pending.exposureUs, p.pending)
+                    synchronized(lock) {
+                        var at = ring.size
+                        while (at > 0 && ring[at - 1].ts > read.ts) at--
+                        ring.add(at, read)
+                        while (ring.size > ADDL_RING) ring.removeFirst().release()
+                        lock.notifyAll()
+                    }
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e("Sos", "capture stopped", t)
+                capError.set(t)
+            } finally {
+                synchronized(lock) { capturing.set(false); lock.notifyAll() }
+            }
+        }, "sos-capture")
+        // The tick record's newest read is this ring's.
+        tickSourceOverride = TickRecorder.TickSource {
+            val r = synchronized(lock) { ring.lastOrNull() } ?: return@TickSource null
+            val iso = Duel.ISOS[r.cell / 5]; val phys = minOf(iso, ceil)
+            TickRecorder.TickRead(r.ts, iso, phys, r.expUs, iso.toDouble() / phys, "manual") {
+                runCatching { r.take(); r.frame }.getOrNull()
+            }
+        }
+
+        fun q(v: List<Double>, p: Double): Double {
+            val s = v.filter { !it.isNaN() }.sorted()
+            return if (s.isEmpty()) Double.NaN else s[((s.size - 1) * p).toInt()]
+        }
+        fun jsonBox(b: DoubleArray) = JSONArray(b.toList())
+        fun f1(x: Double) = if (x.isNaN()) "" else "%.1f".format(x)
+        fun f4(x: Double) = if (x.isNaN()) "" else "%.4f".format(x)
+        fun detsOf(u: List<V.D>) = u.map { d -> Detection(FloatArray(4) { d.box[it].toFloat() }, d.conf.toFloat(), d.cls) }
+        fun detsJson(ds: List<Detection>) = JSONArray().also { a -> ds.forEach { a.put(detJson(it)) } }
+        fun vehicle(ds: List<Detection>) = V.perImage(ds.filter { it.confidence >= V.WEAK_LO }.map { d ->
+            V.D(d.confidence.toDouble(), DoubleArray(4) { d.xyxy[it].toDouble() }, d.classId)
+        })
+        fun allDets(ds: List<Detection>) = JSONArray().also { a ->
+            for (d in ds) if (d.confidence >= 0.01f) a.put(JSONObject()
+                .put("xyxy", jsonBox(DoubleArray(4) { d.xyxy[it].toDouble() }))
+                .put("conf", d.confidence.toDouble()).put("class", d.classId))
+        }
+
+        // Second-picture cost (2026-11-27): built from parts measured all the time, so a path never
+        // made (a 4-read aligned sum) is still predicted from what the others measure:
+        //   decode (the key's, every slot; the older reads decode in parallel), one alignment step
+        //   (every aligned sum and the warm-up, per step), forming and detecting (key and second),
+        //   each the p90 of its last SOS_COST_WINDOW; an aligned k-sum has k - 1 alignment steps.
+        val decTimes = ArrayDeque<Double>(); val alignStepTimes = ArrayDeque<Double>()
+        val formTimes = ArrayDeque<Double>(); val detTimes = ArrayDeque<Double>()
+        // The second picture's own decode (older reads) and forming, used once 3 are in: the key's
+        // decode competes at the slot start and ran 30-80 % slower at p90 on the desk (11-26/27).
+        val secDecTimes = ArrayDeque<Double>(); val secFormTimes = ArrayDeque<Double>()
+        fun push(d: ArrayDeque<Double>, v: Double) { if (!v.isNaN()) { d.addLast(v); while (d.size > SOS_COST_WINDOW) d.removeFirst() } }
+        fun p90(d: ArrayDeque<Double>, start: Double) = if (d.isEmpty()) start else q(d.toList(), 0.9)
+        val actualCosts = HashMap<String, ArrayDeque<Double>>()
+        fun predicted(key: String): Pair<Double, String> {
+            val path = key.substringBefore('/'); val k = key.substringAfter('/').toInt()
+            val dec = if (secDecTimes.size >= 3) p90(secDecTimes, 12.0) else p90(decTimes, 12.0)
+            val form = if (secFormTimes.size >= 3) p90(secFormTimes, 6.0) else p90(formTimes, 6.0)
+            val det = p90(detTimes, 16.0)
+            val step = p90(alignStepTimes, 25.0)
+            val over = 2.0
+            return when (path) {
+                "digital" -> (form + det + over) to "form %.0f + det %.0f".format(form, det)
+                "other_read", "gapfree_sum" -> (dec + form + det + over) to "dec %.0f + form %.0f + det %.0f".format(dec, form, det)
+                else -> (dec + (k - 1) * step + form + det + over) to
+                    "dec %.0f + %d x align %.0f + form %.0f + det %.0f".format(dec, k - 1, step, form, det)
+            }
+        }
+        fun addCost(key: String, ms: Double) {
+            val d = actualCosts.getOrPut(key) { ArrayDeque() }
+            d.addLast(ms); while (d.size > SOS_COST_WINDOW) d.removeFirst()
+        }
+
+        val prior = CarPrior()
+        var lastKeyTs = 0L
+        try {
+            requestCell(cell.get())
+            capThread.start()
+            // Warm-up, off the clock and not an output: the first decode (with the native decode's
+            // one-time check), formation, detection, statistics and an alignment run once here, so
+            // the first slot does not pay for code run the first time (~160 ms on the desk).
+            synchronized(lock) { while (capturing.get() && running && ring.size < 2) lock.wait(20) }
+            runCatching {
+                val two = synchronized(lock) { ring.takeLast(2) }
+                two.forEach { it.take() }
+                val wf = two.map { it.frame }
+                val wt = src.formLanesTensor(listOf(listOf(wf.last())), doubleArrayOf(1.0))
+                tfl.detectTensorBatchAllClasses(wt.batch)
+                val wtop = wt.batch.transforms[0].padY.toInt()
+                val wpic = DoubleArray(HowToSense.W * HowToSense.H)
+                HowToSense.pictureRows(tensorRgbRows(wt, 0, wtop), wpic, 0 until HowToSense.H)
+                HowToSense.mergeStats(listOf(HowToSense.statsSums(wpic, cell.get(), 0 until HowToSense.H)))
+                val wp = wf.map { fr -> BurstAlign.pyramid(fr.bayer, fr.width, fr.height, alignPool) }
+                val mv = BurstAlign.step(wp[1], wp[0], alignPool)
+                BurstAlign.moveBack(wf[0].bayer, wf[0].width, wf[0].height, mv, alignPool)
+                // A second warm alignment is the first sample of one alignment step (the first ran cold).
+                val tw2 = now()
+                val wp2 = wf.map { fr -> BurstAlign.pyramid(fr.bayer, fr.width, fr.height, alignPool) }
+                BurstAlign.moveBack(wf[0].bayer, wf[0].width, wf[0].height, BurstAlign.step(wp2[1], wp2[0], alignPool), alignPool)
+                push(alignStepTimes, ms(tw2))
+                src2.formLanesTensor(listOf(wf), doubleArrayOf(1.0))
+            }.onFailure { android.util.Log.w("Sos", "warm-up failed", it) }
+            val clock0 = StepClock.nowNs()
+            var slot = 0
+            var f = 0
+            while (running && f < maxFrames && capError.get() == null) {
+                // ---- the slot: B after the first read's arrival; a late start (the previous slot's
+                // key path overran) jumps to the slot the clock is in.
+                slot = maxOf(slot, ((StepClock.nowNs() - clock0) / periodNs).toInt())
+                val slotStart = clock0 + slot * periodNs
+                val slotEnd = slotStart + periodNs
+                val lead = slotStart - StepClock.nowNs()
+                if (lead > 0) Thread.sleep(lead / 1_000_000, (lead % 1_000_000).toInt())
+                val tStart = StepClock.nowNs()
+                val lateMs = (tStart - slotStart) / 1e6
+                val thisSlot = slot
+                slot++
+                val key: Read? = synchronized(lock) { ring.lastOrNull() }
+                if (key == null || key.ts <= lastKeyTs) {
+                    logger.row("sos_frames", listOf(thisSlot, "", slotStart, slotEnd, f1(lateMs), key?.ts ?: "") +
+                        List(41) { "" } + listOf("no new read since the last slot"))
+                    continue
+                }
+                key.taken = true
+                lastKeyTs = key.ts
+                stepClock.begin()
+                val tDec = now()
+                if (runCatching { key.take() }.isFailure) {
+                    logger.row("sos_frames", listOf(thisSlot, "", slotStart, slotEnd, f1(lateMs), key.ts) +
+                        List(41) { "" } + listOf("key read released before decode"))
+                    continue
+                }
+                val keyDecMs = ms(tDec)
+                push(decTimes, keyDecMs)
+                val kf = key.frame; val km = key.meta
+                val keyCell = key.cell
+                val gIdx = keyCell / 5; val sIdx = keyCell % 5
+                val iso = Duel.ISOS[gIdx]; val phys = minOf(iso, ceil); val ratio = iso.toDouble() / phys
+                val reqCell = cell.get()
+                val switching = keyCell != reqCell
+                stepClock.captured(listOf(km))
+
+                // ---- key: form, detect alone, output at once.
+                val tF = now()
+                val tensor = src.formLanesTensor(listOf(listOf(kf)), doubleArrayOf(ratio))
+                val keyFormMs = ms(tF)
+                push(formTimes, keyFormMs)
+                stepClock.formed()
+                val mp0 = tensor.batch.transforms[0]
+                val top = mp0.padY.toInt()
+                val rgb = tensorRgbRows(tensor, 0, top)
+                // The key picture's statistics beside the detector, on the idle alignment pool: four
+                // bands of whole grid rows.
+                val pic = DoubleArray(HowToSense.W * HowToSense.H)
+                val bandRows = HowToSense.H / 4
+                val pre = (0 until 4).map { b ->
+                    alignPool.submit(java.util.concurrent.Callable {
+                        val rows = b * bandRows until (b + 1) * bandRows
+                        HowToSense.pictureRows(rgb, pic, rows)
+                        HowToSense.statsSums(pic, keyCell, rows)
+                    })
+                }
+                val dets0 = tfl.detectTensorBatchAllClasses(tensor.batch)[0]
+                val keyInferMs = tfl.lastRunMs + tfl.lastDecodeMs
+                stepClock.detected()
+                val per0 = vehicle(dets0)
+                val keyOut = V.nms(per0.out, V.PLACE_IOU)
+                val tKeyOut = StepClock.nowNs()
+                stepClock.decided()
+                push(detTimes, keyInferMs)
+                val keyBmp = src.selectedTensorBitmap(tensor, 0)
+                val keyPath = logger.saveJpegAsync("${frameName(f)}_key", keyBmp, 95)
+                ticks?.publish(TickRecorder.Out(f, tKeyOut, key.ts, detsJson(detsOf(keyOut)), keyPath, "key"))
+
+                // ---- second picture.
+                val look = per0.weak.isNotEmpty() || everyFrameSecond
+                var status = if (look) "" else "not looked"
+                var reason = ""
+                var choice: HowToSense.SecondChoice? = null
+                var pick: HowToSense.SecondCand? = null
+                var predMs = Double.NaN; var predFrom = ""; var remainingMs = Double.NaN; var actualMs = Double.NaN
+                var secDecMs = Double.NaN; var secAlignMs = Double.NaN; var secFormMs = Double.NaN
+                var secInferMs = Double.NaN; var unionMs = Double.NaN
+                var finalOut = keyOut
+                var tFinal = tKeyOut
+                var secDets: List<Detection>? = null
+                var secBmp: Bitmap? = null
+                var secReads: List<Long> = emptyList()
+                var digital = Double.NaN
+                var rawSat: DoubleArray? = null
+                val tSt = now()
+                val st = HowToSense.mergeStats(pre.map { it.get() })
+                val statsWaitMs = ms(tSt)
+                val sizes = prior.sizes()
+                val gyro = gyroWindow.mean(km.timestamp, km.timestamp + km.appliedExpUs * 1_000L)
+                val speed = HowToSense.gyroSpeeds(gyro.first, sizes)
+                val sameCell: List<Read> = synchronized(lock) {
+                    val out = ArrayList<Read>()
+                    var i = ring.indexOf(key)
+                    while (i >= 0 && out.size < 4 && ring[i].cell == keyCell) { out += ring[i]; i-- }
+                    out
+                }
+                val prevRead = sameCell.getOrNull(1)
+                val gapNs = prevRead?.let { key.ts - (it.ts + it.expUs * 1_000L) }
+                val gapFree = if (gapNs != null) gapNs <= SENSE_GAPFREE_NS else sIdx >= 2
+                if (look) {
+                    rawSat = kf.satBins?.let {
+                        HowToSense.rawSatCells(it, RawFrame.SAT_BX, RawFrame.SAT_BY, kf.width * 2, kf.height * 2,
+                            kf.sensorOrientation, mp0.scale, mp0.padX, mp0.padY, top)
+                    } ?: DoubleArray(HowToSense.N)
+                    val ch = HowToSense.second(curve, st, speed, prior.prior(), sizes, keyCell, rawSat, gapFree,
+                        sameCell.size, prevRead != null, lambda)
+                    choice = ch
+                    // 2026-11-27 (user's call): the pick is the largest Em among the candidates the
+                    // reads reach, that add value, and whose predicted cost fits the time left.
+                    remainingMs = (slotEnd - StepClock.nowNs()) / 1e6
+                    val gainers = ch.cands.filter { it.feasible && it.em - it.a > 1e-9 }
+                    val left = remainingMs
+                    val fit = HowToSense.pickSecond(gainers, keyCell) { predicted("${it.path.tag}/${it.k}").first < left }
+                    pick = fit
+                    val pk = fit
+                    if (ch.pick == null) { status = "skipped"; reason = ch.note }
+                    else if (gainers.isEmpty()) { status = "skipped"; reason = "no candidate adds value (Em = A)" }
+                    else if (pk == null) {
+                        val top = HowToSense.pickSecond(gainers, keyCell) { true }!!
+                        status = "skipped"
+                        reason = "nothing fits: best ${top.path.tag} k=${top.k} predicted %.0f ms >= %.0f ms left"
+                            .format(predicted("${top.path.tag}/${top.k}").first, left)
+                    } else {
+                        val ck = "${pk.path.tag}/${pk.k}"
+                        val (pm, pf) = predicted(ck)
+                        predMs = pm; predFrom = pf
+                        run {
+                            val tMake = StepClock.nowNs()
+                            fun leftMs() = (slotEnd - StepClock.nowNs()) / 1e6
+                            fun spentMs() = (StepClock.nowNs() - tMake) / 1e6
+                            val targetIso = if (pk.path == HowToSense.SecondPath.OTHER_READ) iso else Duel.ISOS[pk.cell / 5]
+                            digital = targetIso.toDouble() / phys
+                            var abandoned: String? = null
+                            val lane: List<RawFrame>? = when (pk.path) {
+                                HowToSense.SecondPath.DIGITAL -> { secReads = listOf(key.ts); listOf(kf) }
+                                HowToSense.SecondPath.OTHER_READ -> {
+                                    val r = prevRead!!
+                                    val t = now()
+                                    runCatching { r.take(); listOf(r.frame) }.getOrNull().also {
+                                        secDecMs = ms(t); secReads = listOf(r.ts)
+                                    }
+                                }
+                                else -> {
+                                    val olds = sameCell.subList(1, pk.k)
+                                    secReads = sameCell.take(pk.k).map { it.ts }
+                                    val t = now()
+                                    val ok = runCatching {
+                                        olds.map { r -> alignPool.submit { r.take() } }.forEach { it.get() }
+                                    }.isSuccess
+                                    secDecMs = ms(t)
+                                    push(secDecTimes, secDecMs)
+                                    if (!ok) null
+                                    else if (pk.path == HowToSense.SecondPath.GAPFREE_SUM) listOf(kf) + olds.map { it.frame }
+                                    else if (pm - spentMs() > leftMs()) { abandoned = "before the alignment"; null }
+                                    else {
+                                        val ta = now()
+                                        val rs = listOf(kf) + olds.map { it.frame }
+                                        val pyr = rs.map { fr -> BurstAlign.pyramid(fr.bayer, fr.width, fr.height, alignPool) }
+                                        val acc = BurstAlign.accumulate((1 until rs.size).map { j ->
+                                            BurstAlign.step(pyr[j - 1], pyr[j], alignPool) })
+                                        val moved = acc.withIndex().map { (j, mv) ->
+                                            val fr = rs[j + 1]
+                                            RawFrame(BurstAlign.moveBack(fr.bayer, fr.width, fr.height, mv, alignPool),
+                                                fr.width, fr.height, fr.cfaPattern, fr.maxDn, fr.sensorOrientation,
+                                                fr.whiteBalance, fr.cameraToSrgb)
+                                        }
+                                        secAlignMs = ms(ta)
+                                        push(alignStepTimes, secAlignMs / (pk.k - 1))
+                                        listOf(kf) + moved
+                                    }
+                                }
+                            }
+                            if (lane == null && abandoned == null) { status = "skipped"; reason = "reads released before decode" }
+                            else if (lane != null) {
+                                val tf2 = now()
+                                val t2 = src2.formLanesTensor(listOf(lane), doubleArrayOf(digital))
+                                secFormMs = ms(tf2)
+                                push(secFormTimes, secFormMs)
+                                val detP90 = q(detTimes.toList(), 0.9).let { if (it.isNaN()) 16.0 else it }
+                                if (detP90 > leftMs()) abandoned = "before the detection"
+                                else {
+                                    val ti = now()
+                                    val d2 = tfl.detectTensorBatchAllClasses(t2.batch)[0]
+                                    secInferMs = ms(ti)
+                                    push(detTimes, secInferMs)
+                                    secDets = d2
+                                    val tu = now()
+                                    val merged = V.nms(keyOut + vehicle(d2).out, V.PLACE_IOU)
+                                    unionMs = ms(tu)
+                                    val tDone = StepClock.nowNs()
+                                    actualMs = (tDone - tMake) / 1e6
+                                    addCost(ck, actualMs)
+                                    secBmp = src2.selectedTensorBitmap(t2, 0)
+                                    if (tDone <= slotEnd) {
+                                        status = "made"
+                                        finalOut = merged
+                                        tFinal = tDone
+                                        stepClock.decided()
+                                    } else {
+                                        status = "discarded"
+                                        reason = "done %.1f ms after the slot end".format((tDone - slotEnd) / 1e6)
+                                    }
+                                }
+                            }
+                            if (abandoned != null) { status = "discarded"; reason = "abandoned $abandoned" }
+                        }
+                    }
+                }
+                val secPath = secBmp?.let { logger.saveJpegAsync("${frameName(f)}_second", it, 95) } ?: ""
+                if (status == "made") ticks?.publish(TickRecorder.Out(f, tFinal, key.ts, detsJson(detsOf(finalOut)),
+                    keyPath, "merged with the second picture ($secPath)"))
+                val outDets = detsOf(finalOut)
+
+                // ---- the next key setting, off the output path (as sense).
+                fun toPic(b: DoubleArray) = doubleArrayOf(b[0] * mp0.scale + mp0.padX, b[1] * mp0.scale + mp0.padY - top,
+                    b[2] * mp0.scale + mp0.padX, b[3] * mp0.scale + mp0.padY - top)
+                prior.addOutput(finalOut.map { toPic(it.box) })
+                val wPrior = prior.prior(); val szPrior = prior.sizes(); val nPrior = prior.frames
+                val fIdx = f; val keyTs = key.ts
+                chooser.submit {
+                    try {
+                        val tC = now()
+                        val sp = HowToSense.gyroSpeeds(gyro.first, szPrior)
+                        val speedMed = q(sp.toList(), 0.5)
+                        val ch = JSONObject().put("frame", fIdx).put("key_ts", keyTs)
+                            .put("cell", keyCell).put("iso", iso).put("shutter_us", Duel.SHUTTERS_US[sIdx])
+                            .put("gyro", JSONObject().put("w", JSONArray(gyro.first.toList())).put("samples", gyro.second))
+                            .put("speed_median", if (speedMed.isNaN()) JSONObject.NULL else speedMed)
+                            .put("prior_outputs", nPrior)
+                        if (keyCell != cell.get()) {
+                            logger.row("sense_choices", listOf(fIdx, keyTs, tC, "0.0", f1(ms(tC)),
+                                "the requested setting has not arrived: keep", 0, "", "", "", "", f1(speedMed), nPrior))
+                            logger.jsonl("choices", ch.put("rule", "the requested setting has not arrived: keep").put("moved", false))
+                        } else {
+                            val c = HowToSense.choose(curve, st, sp, wPrior, szPrior, keyCell, HowToSense.DENS)
+                            val mv = c.next != keyCell && running
+                            if (mv) requestCell(c.next)
+                            logger.row("sense_choices", listOf(fIdx, keyTs, tC, "0.0", f1(ms(tC)),
+                                "argmax E, move if the gain exceeds the threshold", if (mv) 1 else 0,
+                                if (mv) Duel.ISOS[c.next / 5] else "", if (mv) Duel.SHUTTERS_US[c.next % 5] else "",
+                                f4(c.e[c.best] - c.e[keyCell]), f4(c.threshold), f1(speedMed), nPrior))
+                            logger.jsonl("choices", ch.put("rule", "argmax E, move if the gain exceeds the curve's standard error")
+                                .put("e", JSONArray(c.e.toList())).put("best", c.best).put("moved", mv)
+                                .put("next", if (mv) c.next else keyCell))
+                        }
+                    } catch (t: Throwable) {
+                        android.util.Log.e("Sos", "key choice failed", t)
+                    }
+                }
+
+                // ---- records.
+                val keyEnd = km.timestamp + km.appliedExpUs * 1_000L
+                logger.jsonl("candidate_dets", JSONObject().put("frame", f).put("role", "key").put("made_by", "frame")
+                    .put("reads_ts", JSONArray(listOf(key.ts))).put("iso", iso).put("analog_gain", km.appliedIso)
+                    .put("digital_gain", ratio).put("frame_exposure_us", km.appliedExpUs).put("sensor_ts", km.timestamp)
+                    .put("dets", allDets(dets0)))
+                val pk = pick
+                if (secDets != null && pk != null) logger.jsonl("candidate_dets", JSONObject().put("frame", f)
+                    .put("role", "second").put("made_by", pk.path.tag).put("n_reads", secReads.size)
+                    .put("reads_ts", JSONArray(secReads))
+                    .put("iso", if (pk.path == HowToSense.SecondPath.OTHER_READ) iso else Duel.ISOS[pk.cell / 5])
+                    .put("shutter_us_total", Duel.SHUTTERS_US[sIdx].toLong() * pk.k).put("digital_gain", digital)
+                    .put("status", status).put("dets", allDets(secDets!!)))
+                val outArr = JSONArray()
+                for (d in finalOut) outArr.put(JSONObject().put("xyxy", jsonBox(d.box)).put("evidence", d.conf)
+                    .put("class", d.cls).put("from", if (keyOut.any { it === d }) "key" else "second").put("out", true))
+                logger.jsonl("dets", JSONObject().put("frame", f).put("method", name).put("dets", outArr))
+                logger.jsonl("decisions", JSONObject().put("frame", f).put("slot", thisSlot).put("mode", name)
+                    .put("version", SOS_VERSION).put("key_ts", key.ts).put("key_cell", keyCell).put("req_cell", reqCell)
+                    .put("switching", switching).put("look", look).put("status", status).put("reason", reason)
+                    .put("lambda", lambda).put("reads_avail", sameCell.size)
+                    .put("gap_ms", gapNs?.let { Math.round(it / 1e3) / 1e3 } ?: JSONObject.NULL).put("gap_free", gapFree)
+                    .put("candidates", choice?.let { c -> JSONArray().also { a ->
+                        for (x in c.cands) a.put(JSONObject().put("iso", Duel.ISOS[x.cell / 5])
+                            .put("shutter_us", Duel.SHUTTERS_US[x.cell % 5]).put("k", x.k).put("path", x.path.tag)
+                            .put("a", x.a).put("m", x.m).put("i", x.i).put("lambda", x.lambda).put("em", x.em)
+                            .put("feasible", x.feasible))
+                    } } ?: JSONObject.NULL)
+                    .put("best", choice?.best?.let { "${Duel.ISOS[it.cell / 5]}/${Duel.SHUTTERS_US[it.cell % 5]}/${it.path.tag}" } ?: JSONObject.NULL)
+                    .put("pick", pk?.let { "${Duel.ISOS[it.cell / 5]}/${Duel.SHUTTERS_US[it.cell % 5]}/${it.path.tag}" } ?: JSONObject.NULL)
+                    .put("pick_by_em", choice?.pick?.let { "${Duel.ISOS[it.cell / 5]}/${Duel.SHUTTERS_US[it.cell % 5]}/${it.path.tag}" } ?: JSONObject.NULL)
+                    .put("pick_rule", "largest Em among reachable candidates that add value and whose predicted cost fits the time left")
+                    .put("note", choice?.note ?: "")
+                    .put("raw_max", kf.rawMax)
+                    .put("raw_sat", rawSat?.let { r -> JSONArray(r.map { Math.round(it * 1e4) / 1e4 }) } ?: JSONObject.NULL)
+                    .put("stats_wait_ms", Math.round(statsWaitMs * 10) / 10.0)
+                    .put("decide_after_key_out_ms", if (remainingMs.isNaN()) JSONObject.NULL else
+                        Math.round(((slotEnd - tKeyOut) / 1e6 - remainingMs) * 10) / 10.0)
+                    .put("predicted_ms", if (predMs.isNaN()) JSONObject.NULL else predMs)
+                    .put("remaining_ms", if (remainingMs.isNaN()) JSONObject.NULL else remainingMs)
+                    .put("actual_ms", if (actualMs.isNaN()) JSONObject.NULL else actualMs))
+                logger.row("sos_frames", listOf(thisSlot, f, slotStart, slotEnd, f1(lateMs), key.ts, iso,
+                    Duel.SHUTTERS_US[sIdx], Duel.ISOS[reqCell / 5], Duel.SHUTTERS_US[reqCell % 5], if (switching) 1 else 0,
+                    tKeyOut, tFinal, f1(keyDecMs), f1(keyFormMs), f1(keyInferMs), f1((tKeyOut - slotStart) / 1e6),
+                    keyOut.size, per0.weak.size, if (look) 1 else 0, status, reason, pk?.path?.tag ?: "",
+                    pk?.let { if (it.path == HowToSense.SecondPath.OTHER_READ) iso else Duel.ISOS[it.cell / 5] } ?: "",
+                    pk?.let { Duel.SHUTTERS_US[sIdx].toLong() * it.k } ?: "", pk?.k ?: "", f4(digital),
+                    pk?.lambda ?: "", pk?.let { f4(it.em) } ?: "", pk?.let { f4(it.a) } ?: "", pk?.let { f4(it.m) } ?: "",
+                    pk?.let { f4(it.i) } ?: "", f1(predMs), predFrom, f1(remainingMs), f1(actualMs), f1(secDecMs),
+                    f1(secAlignMs), f1(secFormMs), f1(secInferMs), if (unionMs.isNaN()) "" else "%.2f".format(unionMs),
+                    finalOut.size, finalOut.count { d -> keyOut.none { it === d } }, sameCell.size,
+                    gapNs?.let { "%.3f".format(it / 1e6) } ?: "", kf.rawMax,
+                    rawSat?.let { r -> f4(r.maxOrNull() ?: 0.0) } ?: "", choice?.note ?: ""))
+                logFrame(f, name, lattice.cell(gIdx, sIdx), iso, Duel.SHUTTERS_US[sIdx], if (status == "made") 2 else 1,
+                    status == "made", keyFormMs, keyInferMs, (tFinal - tStart) / 1e6, outDets, keyPath,
+                    tieBreak = status, applyBoost = false, captureMs = keyDecMs, writeDetsLine = false,
+                    metaOverride = km, publishTick = false)
+                runCatching { onFrame(keyBmp, src.detectionsForTensorPreview(outDets, tensor, 0), iso, Duel.SHUTTERS_US[sIdx]) }
+                onStatus("$name f=$f ISO$iso 1/${HowToSense.DENS[sIdx]} out=${outDets.size} second=${status.ifEmpty { "-" }} " +
+                    "key ${"%.0f".format((tKeyOut - slotStart) / 1e6)}ms")
+                f++
+            }
+        } finally {
+            tickSourceOverride = null
+            capturing.set(false)
+            chooser.shutdown()
+            runCatching { chooser.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS) }
+            runCatching { capThread.join(3000) }
+            synchronized(lock) { ring.forEach { it.release() }; ring.clear() }
+            runCatching { raw.stopRepeating() }
+            runCatching { chooseLead.shutdownNow(); alignPool.shutdownNow() }
+            runCatching { raw.stopFastCapture() }
+            runCatching { src.shutdown(); src2.shutdown() }
         }
         capError.get()?.let { onStatus("$name: capture stopped (${it.message})") }
         endPass()
@@ -7983,7 +8596,16 @@ class MeasurementController(
         onStatus: (String) -> Unit,
         onFrame: (Bitmap, List<Detection>, Int /*iso*/, Int /*expUs*/) -> Unit = { _, _, _, _ -> },
         counterfactual: Boolean = false,
-        aligned: Boolean = false
+        aligned: Boolean = false,
+        /** collect_cf3 (2026-11-27): every burst read 2..n also on its own, at every lattice ISO,
+         *  by the first read's path (read 1 is the n = 1 row already). */
+        perRead: Boolean = false,
+        /** collect_cf3: the 2- and 4-read sums of the 1/240 and 1/120 bursts again after the
+         *  tracking update (lattice ISOs only), beside the plain sums. */
+        alignShort: Boolean = false,
+        /** collect_cf_lin (2026-11-27): every read as an exact linear picture (lin/), nothing
+         *  detected; see the manifest's linear block. */
+        linear: Boolean = false
     ) {
         val tfl = detector as? com.example.activeperception.acquire.TfliteYoloDetector
             ?: error("collect requires TfliteYoloDetector")
@@ -8006,7 +8628,8 @@ class MeasurementController(
         // A counterfactual moment's 13 shots go in one request: a second request would wait
         // for the first one's last frame and open a gap in the middle of the moment.
         val CHUNK = if (counterfactual) 13 else 10
-        startPass(if (aligned) "collect_cf2" else if (counterfactual) "collect_cf" else if (pipelineAB) "collect_5x5_ab"
+        val cf3 = perRead || alignShort
+        startPass(if (linear) "collect_cf_lin" else if (cf3) "collect_cf3" else if (aligned) "collect_cf2" else if (counterfactual) "collect_cf" else if (pipelineAB) "collect_5x5_ab"
             else "collect_5x5", isGtReference = false,
             withFrames = false, methodParams = JSONObject()
                 .put("purpose", "claim 1: every image prop_c synthesizes, beside the real " +
@@ -8066,6 +8689,45 @@ class MeasurementController(
                             .put("gain_ext", "single frames at digital ISO 3200 and 6400"))
                         put("motion_log", "collect_motion.jsonl: per burst, the consecutive-frame tile " +
                             "steps (dx, dy, points; half-quad px = 4 sites = 2 px of the 1020-wide image)")
+                    }
+                    if (linear) {
+                        put("linear", JSONObject()
+                            .put("spec", "phone capture spec 2026-11-27 (cf new capture), stored as linear pictures " +
+                                "so the server makes every image; nothing is detected on the phone")
+                            .put("files", "lin/f<frame>_s<shot>_<kind>.i16.z: zlib (deflate) of int16 little-endian " +
+                                "RGB, row-major, nw x nh x 3 (the letterboxed content only; pad_x, pad_y, nw, nh in " +
+                                "collect_lin.csv); kind r<k> = burst read k (1..4) of burst sj, mv<k> = read k moved onto " +
+                                "read 1 (1/240, 1/120 bursts), real = the check cell")
+                            .put("value", "8 x the linear value of the fused fill's mode 0 before its gain: per output " +
+                                "pixel, R and B = 8 x (sum of its quads' sites) / n, G = 8 x (sum of G1 + G2) / (2 n), " +
+                                "n its quad count (1, 2 or 4: exact integers); black removed, frame's usable white = " +
+                                "white level - black (collect_lin.csv white)")
+                            .put("remake", "image of n reads at ISO g: L = (sum of the n reads' values) / 8; v = L x " +
+                                "(g / analog ISO of the reads); index = 0 if v <= 0 else floor(v), at most the LUT's last; " +
+                                "pixel = lut[index] / 255 per channel; placed at (pad_x, pad_y) of a 640 x 640 canvas of " +
+                                "114 / 255; that float tensor is the detector input (as the phone forms it)")
+                            .put("lut", "lin/lut_w<white>.i32: int32 little-endian sRGB 8-bit codes for 0..white " +
+                                "(Formation.srgbU8), one per usable white value")
+                            .put("aligned", "mv<k>: BurstAlign as collect_cf2 (tiles ${BurstAlign.TX} x ${BurstAlign.TY}, " +
+                                "accumulated consecutive steps), read k moved back onto read 1 at full resolution, then " +
+                                "made linear; an aligned n-sum = r1 + mv2 + .. + mvn")
+                            .put("jpeg", "the 25 counterfactual cells (cf_*) as JPEG 95 as in sos_cf_v1, not detected")
+                            .put("check", "every 50th moment: lin/check_f<frame>_*.png, lossless 640 x 640 detector inputs " +
+                                "formed on the phone (1/60 read 1 at the base ISO, 1/60 2- and 4-sums at the base ISO, 1/240 " +
+                                "aligned 2-sum at the base ISO), to compare with the server's remake bit for bit"))
+                    }
+                    if (cf3) {
+                        put("cf3", JSONObject()
+                            .put("spec", "phone capture spec 2026-11-27 (cf new capture): sos_cf_v1 as it was, plus")
+                            .put("per_read", if (!perRead) JSONObject.NULL else "every burst read k = 2..4 alone at " +
+                                "every lattice ISO by digital gain from the base, the same path as read 1 (the n = 1 " +
+                                "row); files *_rdK_s1x<shutter>_b<base>_g<iso>.jpg, collect_cells kind read, use read_K")
+                            .put("aligned_short", if (!alignShort) JSONObject.NULL else "the 2- and 4-read sums of the " +
+                                "1/240 and 1/120 bursts again after the tracking update (as collect_cf2: reads 2..n moved " +
+                                "back onto read 1 tile by tile), at every lattice ISO; files *_al_s<n>x<shutter>_b<base>" +
+                                "_g<iso>.jpg beside the plain *_pi_ sums; use aligned")
+                            .put("raw", "not saved"))
+                        put("motion_log", "collect_motion.jsonl: per aligned burst, the consecutive-frame tile steps")
                     }
                 })
         logger.csv("collect_frames", listOf("frame", "base_gi", "base_iso", "base_iso_captured",
@@ -8134,6 +8796,54 @@ class MeasurementController(
         raw.armNativeDecodeValidation()
         onStatus("collect 5x5: warming GPU batches…")
         tfl.warmUpAllBatches()
+
+        // ---- collect_cf_lin: exact linear pictures, written beside the capture (bounded in memory).
+        val linDir = java.io.File(logger.dir, "lin").also { if (linear) it.mkdirs() }
+        val linPool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        val linPermits = java.util.concurrent.Semaphore(14)
+        val lutsWritten = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+        if (linear) logger.csv("collect_lin", listOf("frame", "shot", "kind", "burst_sj", "k", "base_gi",
+            "analog_iso", "exposure_us", "sensor_ts_ns", "black", "white", "orientation", "nw", "nh", "pad_x",
+            "pad_y", "bytes", "path", "lut"))
+        /** Writes [fr]'s linear picture as lin/[name].i16.z on the pool; the row goes to collect_lin. */
+        fun saveLinear(fr: RawFrame, name: String, row: List<Any?>) {
+            linPermits.acquire()
+            linPool.execute {
+                try {
+                    val w = fr.width / 2; val h = fr.height / 2
+                    val deg = (fr.sensorOrientation % 360 + 360) % 360
+                    val ow = if (deg == 90 || deg == 270) h else w
+                    val oh = if (deg == 90 || deg == 270) w else h
+                    val sc = minOf(640f / ow, 640f / oh)
+                    val nw = Math.round(ow * sc); val nh = Math.round(oh * sc)
+                    val out = ShortArray(nw * nh * 3)
+                    check(NativeTensorPreprocessor.fillLinearX8(fr.bayer, fr.width, fr.height, fr.cfaPattern,
+                        fr.sensorOrientation, 640, 0, nh, out)) { "linear fill failed" }
+                    val bytes = java.nio.ByteBuffer.allocate(out.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    bytes.asShortBuffer().put(out)
+                    val file = java.io.File(linDir, "$name.i16.z")
+                    java.util.zip.DeflaterOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(file)),
+                        java.util.zip.Deflater(1)).use { it.write(bytes.array()) }
+                    val white = fr.maxDn.toInt()
+                    val lutName = "lut_w$white.i32"
+                    if (lutsWritten.putIfAbsent(white, true) == null) {
+                        val lut = java.nio.ByteBuffer.allocate((white + 1) * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        for (v in 0..white) lut.putInt(com.example.activeperception.acquire.Formation.srgbU8(v.toDouble(), fr.maxDn))
+                        java.io.File(linDir, lutName).writeBytes(lut.array())
+                    }
+                    logger.row("collect_lin", row + listOf(fr.sensorOrientation, nw, nh, (640 - nw) / 2, (640 - nh) / 2,
+                        file.length(), "lin/$name.i16.z", "lin/$lutName"))
+                } catch (t: Throwable) {
+                    android.util.Log.e("SosCollect", "linear $name failed", t)
+                } finally { linPermits.release() }
+            }
+        }
+        /** Every 50th moment: a phone-formed detector input as a lossless PNG (lin/check_*). */
+        fun saveCheckPng(tensor: Exp21TensorResult, lane: Int, name: String) {
+            val bmp = src.selectedTensorBitmap(tensor, lane)
+            java.io.FileOutputStream(java.io.File(linDir, "$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            bmp.recycle()
+        }
         /** Forms and detects lanes [laneN] x [ratio] of [frs] in chunks of at most [maxLanes]:
          *  the source caches one tensor buffer per lane count (17 lanes = 83 MB), so few small
          *  counts keep the 512 MB heap clear. Each lane goes to [each] (tensor, lane in that
@@ -8157,7 +8867,7 @@ class MeasurementController(
             return doubleArrayOf(fMs, iMs)
         }
         // collect_cf2 forms up to 31 lanes a burst: in chunks of 7 (one 34 MB buffer).
-        val maxLanes = if (aligned) 7 else Int.MAX_VALUE
+        val maxLanes = if (aligned || cf3) 7 else Int.MAX_VALUE
         /** Fraction of a decoded frame's sampled sites (black removed) that would clip if its
          *  gain were multiplied by [scale]. */
         fun clipFractionAt(fr: RawFrame, scale: Double): Double {
@@ -8283,6 +8993,77 @@ class MeasurementController(
                                 cfBase = next
                             }
                             burst += frame
+                            if (linear) {
+                                val bTs = meta.timestamp
+                                saveLinear(frame, "f%04d_s%02d_b%d_r%d".format(f, i, u.sj, s.k + 1),
+                                    listOf(f, i, "read", u.sj, s.k + 1, b, meta.appliedIso, meta.appliedExpUs, bTs,
+                                        meta.black, frame.maxDn.toInt()))
+                                nImages++
+                                if (s.k < u.n - 1) continue
+                                val tl = now()
+                                // The 25 counterfactual cells, as in sos_cf_v1, formed but not detected.
+                                val cfN = ArrayList<Int>(); val cfR = ArrayList<Double>(); val cfG = ArrayList<Int>(); val cfS = ArrayList<Int>()
+                                if (u.sj < 2) for (g in 0 until nG) { cfN += 1; cfR += gains[g].toDouble() / captured(b); cfG += g; cfS += u.sj }
+                                else { var n = 1; var row = u.sj
+                                    while (n <= u.n && row < nS) { for (g in 0 until nG) { cfN += n; cfR += gains[g].toDouble() / captured(b); cfG += g; cfS += row }; n *= 2; row++ } }
+                                var st = 0
+                                while (st < cfN.size) {
+                                    val en = minOf(cfN.size, st + 7)
+                                    val tf = now()
+                                    val t = src.formExplicitBurstTensor(burst, cfN.subList(st, en).toIntArray(), cfR.subList(st, en).toDoubleArray())
+                                    formMs += ms(tf)
+                                    for (l in st until en) {
+                                        val path = saveLaneJpeg(t, l - st, "${frameName(f)}_cf_s${cfN[l]}x${shutters[u.sj]}_b${gains[b]}_g${gains[cfG[l]]}")
+                                        logCell("synth_nodet", cfG[l], cfS[l], u.sj, captured(b), cfN[l], cfN[l] > 1 && shutters[u.sj] < frameFloorUs,
+                                            cfR[l], burstShot, burstTs, doubleArrayOf(Double.NaN, Double.NaN), emptyList(), path, "counterfactual")
+                                    }
+                                    nImages += en - st
+                                    st = en
+                                }
+                                val check = f % 50 == 0
+                                if (check && u.sj == 2) {
+                                    val t = src.formExplicitBurstTensor(burst, intArrayOf(1, 2, 4), DoubleArray(3) { gains[b].toDouble() / captured(b) })
+                                    for ((l, n) in listOf(1, 2, 4).withIndex()) saveCheckPng(t, l, "check_f%04d_s%dx%d_g%d".format(f, n, shutters[u.sj], gains[b]))
+                                }
+                                // 1/240, 1/120: reads 2..n moved onto read 1 (as collect_cf2), saved linear.
+                                if (u.sj < 2 && u.n > 1) {
+                                    val ta = now()
+                                    val bw = burst[0].width; val bh = burst[0].height
+                                    val pyr = burst.map { fr -> alignPool.submit(java.util.concurrent.Callable {
+                                        BurstAlign.pyramid(fr.bayer, fr.width, fr.height) }) }.map { it.get() }
+                                    val steps = (1 until burst.size).map { k -> BurstAlign.step(pyr[k - 1], pyr[k], alignPool) }
+                                    val acc = BurstAlign.accumulate(steps)
+                                    val moved = acc.withIndex().map { (k, m) -> alignPool.submit(java.util.concurrent.Callable {
+                                        BurstAlign.moveBack(burst[k + 1].bayer, bw, bh, m) }) }.mapIndexed { k, job ->
+                                        val fr = burst[k + 1]
+                                        RawFrame(job.get(), fr.width, fr.height, fr.cfaPattern, fr.maxDn, fr.sensorOrientation,
+                                            fr.whiteBalance, fr.cameraToSrgb)
+                                    }
+                                    val alignMs = ms(ta)
+                                    moved.forEachIndexed { k, mfr ->
+                                        saveLinear(mfr, "f%04d_s%02d_b%d_mv%d".format(f, burstShot + k + 1, u.sj, k + 2),
+                                            listOf(f, burstShot + k + 1, "moved", u.sj, k + 2, b, meta.appliedIso, meta.appliedExpUs,
+                                                -1L, meta.black, mfr.maxDn.toInt()))
+                                    }
+                                    nImages += moved.size
+                                    if (check && u.sj == 0) {
+                                        val t = src.formExplicitBurstTensor(listOf(burst[0], moved[0]), intArrayOf(2),
+                                            doubleArrayOf(gains[b].toDouble() / captured(b)))
+                                        saveCheckPng(t, 0, "check_f%04d_al_s2x%d_g%d".format(f, shutters[u.sj], gains[b]))
+                                    }
+                                    val fr0 = f; val bsj = u.sj
+                                    val stepJson = JSONArray(steps.map { stp -> JSONArray(stp.map { t ->
+                                        JSONArray(listOf(Math.round(t[0] * 1000) / 1000.0, Math.round(t[1] * 1000) / 1000.0, t[2].toInt())) }) })
+                                    detsWriter.execute {
+                                        logger.jsonl("collect_motion", JSONObject().put("frame", fr0).put("burst_sj", bsj)
+                                            .put("tiles", JSONArray(listOf(BurstAlign.TX, BurstAlign.TY)))
+                                            .put("align_ms", alignMs).put("steps", stepJson))
+                                    }
+                                }
+                                logMs += ms(tl)
+                                burst.clear()
+                                continue
+                            }
                             if (s.k < u.n - 1) continue
                             // Rows prop_c makes from this burst: n = 1, 2, 4 frames.
                             val laneBurst = ArrayList<Int>(); val laneRatio = ArrayList<Double>()
@@ -8301,7 +9082,8 @@ class MeasurementController(
                             // collect_cf2: the tracking update (CPU) runs while the plain sums are
                             // formed and detected (GPU), and is joined after them.
                             val frozen = ArrayList(burst)
-                            val alignJob = if (aligned && u.n > 1) alignLead.submit(java.util.concurrent.Callable {
+                            val alignThis = (aligned || (alignShort && u.sj < 2)) && u.n > 1
+                            val alignJob = if (alignThis) alignLead.submit(java.util.concurrent.Callable {
                                 val ta = now()
                                 val bw = frozen[0].width; val bh = frozen[0].height
                                 val pyr = frozen.map { fr -> alignPool.submit(java.util.concurrent.Callable {
@@ -8346,6 +9128,24 @@ class MeasurementController(
                             formMs += fi[0]; inferMs += fi[1]
                             nImages += laneBurst.size
                             logMs += ms(tl) - fi[0] - fi[1]
+                            if (perRead) {
+                                // cf3: reads 2..n of the burst alone, every lattice ISO (read 1 is the n = 1 row).
+                                for (k in 1 until burst.size) {
+                                    val tr = now()
+                                    val rfi = formAndDetect(listOf(burst[k]), List(nG) { 1 },
+                                        List(nG) { g -> gains[g].toDouble() / captured(b) }, maxLanes) { rTensor, tLane, lane, laneDets ->
+                                        val stats = lumaAndClipFromTensorLane(rTensor, tLane)
+                                        val path = saveLaneJpeg(rTensor, tLane, "${frameName(f)}_rd${k + 1}_s1x" +
+                                            "${shutters[u.sj]}_b${gains[b]}_g${gains[lane]}")
+                                        logCell("read", lane, u.sj, u.sj, captured(b), 1, false,
+                                            gains[lane].toDouble() / captured(b), burstShot + k, burstTs, stats, laneDets,
+                                            path, "read_${k + 1}")
+                                    }
+                                    formMs += rfi[0]; inferMs += rfi[1]
+                                    nImages += nG
+                                    logMs += ms(tr) - rfi[0] - rfi[1]
+                                }
+                            }
                             if (alignJob != null) {
                                 // Tracking update: frames 1..n-1 moved back onto frame 0.
                                 val tw0 = now()
@@ -8354,8 +9154,9 @@ class MeasurementController(
                                 val aBurst = ArrayList<Int>(); val aRatio = ArrayList<Double>()
                                 val aGi = ArrayList<Int>(); val aSj = ArrayList<Int>()
                                 var an = 2; var arow = u.sj + 1
+                                val aGains = if (aligned) nGx else nG
                                 while (an <= u.n && arow < nS) {
-                                    for (g in 0 until nGx) {
+                                    for (g in 0 until aGains) {
                                         aBurst += an; aRatio += gainsExt[g].toDouble() / captured(b)
                                         aGi += g; aSj += arow
                                     }
@@ -8384,6 +9185,11 @@ class MeasurementController(
                                 logMs += ms(tal) - afi[0] - afi[1]
                             }
                             burst.clear()
+                        } else if (linear) {
+                            saveLinear(frame, "f%04d_s%02d_real_g%d_e%d".format(f, i, gains[u.gi], shutters[u.sj]),
+                                listOf(f, i, "real", u.sj, 1, u.gi, meta.appliedIso, meta.appliedExpUs, meta.timestamp,
+                                    meta.black, frame.maxDn.toInt()))
+                            nImages++
                         } else {
                             val ratio = gains[u.gi].toDouble() / captured(u.gi)
                             val tf = now()
@@ -8437,7 +9243,7 @@ class MeasurementController(
                 lastFrameIdx = f
                 totalFramesLogged += 1
                 preview?.let { bmp -> runCatching { onFrame(bmp, previewDets, gains[b], shutters[2]) } }
-                onStatus((if (aligned) "COLLECT CF2" else if (counterfactual) "COLLECT CF" else "COLLECT55") +
+                onStatus((if (linear) "COLLECT CF LIN" else if (cf3) "COLLECT CF3" else if (aligned) "COLLECT CF2" else if (counterfactual) "COLLECT CF" else "COLLECT55") +
                     " f=$f base ISO ${gains[b]} $pipeline | ${shots.size} shots, " +
                     "$nImages images | ${"%.0f".format(totalMs)}ms")
                 f++
@@ -8447,6 +9253,7 @@ class MeasurementController(
             src.resampleMode = 0
             runCatching { raw.stopFastCapture() }
             runCatching { src.shutdown() }
+            runCatching { linPool.shutdown(); linPool.awaitTermination(60, java.util.concurrent.TimeUnit.SECONDS) }
             runCatching {
                 jpegPool.shutdown(); detsWriter.shutdown(); alignPool.shutdownNow(); alignLead.shutdownNow()
                 jpegPool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -8522,6 +9329,15 @@ class MeasurementController(
         writeManifest(method, isGtReference, w, h, methodParams)
         if (withFrames) logger.csv("frames", headers())
         wireImuLog()
+        if (tickRecord) {
+            val former = ParallelRawCandidateSource(grid, raw, nThreads = 2,
+                colorPipeline = ColorPipeline.ORIGINAL_GAIN_SRGB, burstWindow = BurstWindow.FIRST_N)
+            tickFormer = former
+            val ceilNow = v2AnalogCeil()
+            raw.tickNominalIsoFor = { p -> if (ceilNow > 0 && p >= ceilNow) Duel.ISOS.last() else p }
+            ticks = TickRecorder(logger, former, StepClock.nowNs(), tickPeriodMs * 1_000_000L,
+                { tickSourceOverride ?: raw.parallelTickSource() }).also { it.start() }
+        }
         detectionTotalAboveThresh = 0
         detectionTotalAtFloor = 0
         totalFramesLogged = 0
@@ -8530,6 +9346,11 @@ class MeasurementController(
 
     private fun endPass() {
         unwireImuLog()
+        val tickSummary = ticks?.let { t -> runCatching { t.stop() }; t.summary() }
+        ticks = null
+        tickSourceOverride = null
+        runCatching { tickFormer?.shutdown() }
+        tickFormer = null
         logger.flush()
         // Written so the run's totals can be cited from the logs alone.
         runCatching {
@@ -8540,6 +9361,7 @@ class MeasurementController(
                 .put("select_conf_threshold", selectConf)
                 .put("detector_conf_floor", 0.01)
                 .put("ts_ms", System.currentTimeMillis())
+                .put("tick_record", tickSummary ?: JSONObject.NULL)
             val sp = speedMeter.result(sensors.totalYawDeg, System.currentTimeMillis())
             ExperimentSession.lastLapS = sp.lapS
             fun num(v: Double): Any = if (v.isNaN()) JSONObject.NULL else Math.round(v * 1000) / 1000.0

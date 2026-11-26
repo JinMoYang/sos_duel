@@ -199,6 +199,10 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
     val bitmapWidth: Int get() = if (sensorOrientation.mod(180) == 0) sensorBitmapWidth else sensorBitmapHeight
     val bitmapHeight: Int get() = if (sensorOrientation.mod(180) == 0) sensorBitmapHeight else sensorBitmapWidth
     var timestampSource: Int = 0; private set
+    /** The camera's default request per template (2026-11-26): the settings our manual requests
+     *  leave to the template (optical stabilization, noise reduction, ...), and what the camera
+     *  offers. JSON text; written into every manifest (request_templates). */
+    var templateReport: String = "{}"; private set
     /** Extra clockwise rotation for non-upright mounts (0/90/180/270), added to the
      *  sensor's own orientation so the whole pipeline — detector input, preview and JPEG
      *  logging — sees an upright image. Set before a run starts: formation buffers are
@@ -373,6 +377,43 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
         }
         Log.i(TAG, "camera0=${width}x$height cfa=$cfaPattern white=$maxDn " +
             "syncDeclared=$syncMaxLatency timestamp=$timestampSource orientation=$sensorOrientation")
+        templateReport = runCatching { buildTemplateReport() }.getOrElse { "{\"error\":\"${it.message}\"}" }
+        Log.i(TAG, "request templates: $templateReport")
+    }
+
+    /** See [templateReport]. Values are the camera2 enum integers. */
+    private fun buildTemplateReport(): String {
+        val dev = device ?: return "{}"
+        val keys = listOf<Pair<String, CaptureRequest.Key<*>>>(
+            "lens_optical_stabilization_mode" to CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+            "control_video_stabilization_mode" to CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            "noise_reduction_mode" to CaptureRequest.NOISE_REDUCTION_MODE,
+            "edge_mode" to CaptureRequest.EDGE_MODE,
+            "hot_pixel_mode" to CaptureRequest.HOT_PIXEL_MODE,
+            "shading_mode" to CaptureRequest.SHADING_MODE,
+            "statistics_lens_shading_map_mode" to CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+            "color_correction_aberration_mode" to CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+            "tonemap_mode" to CaptureRequest.TONEMAP_MODE,
+            "control_ae_antibanding_mode" to CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+            "control_capture_intent" to CaptureRequest.CONTROL_CAPTURE_INTENT,
+            "distortion_correction_mode" to CaptureRequest.DISTORTION_CORRECTION_MODE,
+            "sensor_frame_duration_ns" to CaptureRequest.SENSOR_FRAME_DURATION
+        ) + (if (Build.VERSION.SDK_INT >= 30) listOf("control_zoom_ratio" to CaptureRequest.CONTROL_ZOOM_RATIO) else emptyList()) +
+            (if (Build.VERSION.SDK_INT >= 31) listOf("sensor_pixel_mode" to CaptureRequest.SENSOR_PIXEL_MODE) else emptyList())
+        val out = org.json.JSONObject()
+        for ((name, t) in listOf("preview" to CameraDevice.TEMPLATE_PREVIEW, "still_capture" to CameraDevice.TEMPLATE_STILL_CAPTURE,
+                "record" to CameraDevice.TEMPLATE_RECORD, "manual" to CameraDevice.TEMPLATE_MANUAL)) {
+            val req = runCatching { dev.createCaptureRequest(t) }.getOrNull()
+            if (req == null) { out.put(name, org.json.JSONObject.NULL); continue }
+            val o = org.json.JSONObject()
+            for ((k, key) in keys) o.put(k, runCatching { req.get(key)?.toString() }.getOrNull() ?: org.json.JSONObject.NULL)
+            out.put(name, o)
+        }
+        out.put("available_optical_stabilization", org.json.JSONArray(
+            chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toList() ?: emptyList<Int>()))
+        out.put("available_video_stabilization", org.json.JSONArray(
+            chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList() ?: emptyList<Int>()))
+        return out.toString()
     }
 
     fun availableRawStreamConfigs(): List<RawStreamConfig> {
@@ -991,12 +1032,16 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
     ) {
         val timestamp: Long = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: image.timestamp
         val exposureUs: Long = result.sensorState().exposureUs
+        /** Applied analog ISO, from the capture result. */
+        val iso: Int = result.sensorState().iso
         private val used = java.util.concurrent.atomic.AtomicBoolean(false)
 
-        fun decode(): Pair<RawFrame, RawMeta> {
+        /** [satCount]: also count the RAW pixels at the white level ([RawFrame.satBins]). */
+        fun decode(satCount: Boolean = false): Pair<RawFrame, RawMeta> {
             check(used.compareAndSet(false, true)) { "read already used" }
             try {
-                val d = this@RawSensorCapturer.decode(image, result, expected, commandId, nativeDecode = true)
+                val d = this@RawSensorCapturer.decode(image, result, expected, commandId, nativeDecode = true,
+                    satCount = satCount)
                 return d.frame to d.meta
             } finally {
                 image.close()
@@ -1174,6 +1219,11 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
                                  val pending: PendingRead?) {
             var taken = false
             var inRing = true
+            /** The decoded read, decoding it on the first call (a take and the tick record may ask
+             *  for the same read; it is decoded once). Throws if the buffer was released unread. */
+            fun decodeOnce(): ParallelRead = synchronized(this) {
+                read ?: pending!!.decode().let { (fr, m) -> ParallelRead(fr, m, key).also { read = it } }
+            }
         }
         private val keysLock = Any()
         private var applied: List<ParallelKey> = emptyList()
@@ -1439,6 +1489,21 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
             }
         }
 
+        /** The tick record (2026-11-26): the newest read in the ring, whatever its key, as a
+         *  [TickRecorder.TickRead] whose frame is decoded once and shared with the takes. */
+        fun newestForTick(): TickRecorder.TickRead? {
+            val s = synchronized(lock) { ring.lastOrNull() } ?: return null
+            val r = s.read
+            val (phys, expUs, keyTag) = when (val k = s.key) {
+                is ParallelKey.Manual -> Triple(k.state.iso, k.state.exposureUs, "manual")
+                ParallelKey.Ae -> Triple(r?.meta?.appliedIso ?: s.pending?.iso ?: -1,
+                    r?.meta?.appliedExpUs ?: s.pending?.exposureUs ?: -1L, "ae")
+            }
+            val nominal = if (s.key is ParallelKey.Manual) tickNominalIsoFor?.invoke(phys) ?: phys else phys
+            val ratio = if (phys > 0) nominal.toDouble() / phys else 1.0
+            return TickRecorder.TickRead(s.ts, nominal, phys, expUs, ratio, keyTag) { s.decodeOnce().frame }
+        }
+
         /** Paced take: [keys] becomes the pattern (unless [setPattern] is false: the caller set
          *  it); after the output clock, the newest [n] fresh reads of keys[0] when there is one
          *  key, else the newest fresh read of each key: keys[0] (the output's) newer than every
@@ -1476,11 +1541,9 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
             }
             val slots = got!!
             val decodes = slots.map { s ->
-                if (s.read != null) null else decodePool.submit(java.util.concurrent.Callable { s.pending!!.decode() })
+                if (s.read != null) null else decodePool.submit(java.util.concurrent.Callable { s.decodeOnce() })
             }
-            val reads = slots.mapIndexed { i, s ->
-                s.read ?: decodes[i]!!.get().let { (fr, m) -> ParallelRead(fr, m, s.key).also { s.read = it } }
-            }
+            val reads = slots.mapIndexed { i, s -> s.read ?: decodes[i]!!.get() }
             lastReturnedTs = maxOf(lastReturnedTs, reads.maxOf { it.meta.timestamp })
             for (r in reads) lastReturnedByKey[r.key] = r.meta.timestamp
             val metas = reads.map { it.meta }
@@ -1493,6 +1556,13 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
     }
 
     @Volatile private var parallel: ParallelStream? = null
+    /** Tick record (2026-11-26): the ISO a manual parallel read stands for, from its analog ISO
+     *  (the v2 lattice's 1600 is read at the analog ceiling and formed x 1600 / ceiling). Null: the
+     *  analog ISO itself. Set by the controller. */
+    @Volatile var tickNominalIsoFor: ((Int) -> Int)? = null
+
+    /** Tick record: the parallel stream's newest read now, or null (no stream). */
+    fun parallelTickSource(): TickRecorder.TickSource = TickRecorder.TickSource { parallel?.newestForTick() }
     /** Switch probe: called with every read the parallel stream decodes (frame, metadata, the
      *  exposure it was requested at; -1 for phone AE), on the stream's thread. */
     @Volatile var parallelReadHook: ((RawFrame, RawMeta, Long) -> Unit)? = null
@@ -2015,7 +2085,9 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
         result: TotalCaptureResult,
         expected: SensorState?,
         commandId: Long?,
-        nativeDecode: Boolean = false
+        nativeDecode: Boolean = false,
+        /** Count the RAW pixels at the white level per bin ([RawFrame.satBins], 2026-11-26). */
+        satCount: Boolean = false
     ): Decoded {
         val plane = image.planes[0]
         val bytes = plane.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
@@ -2086,8 +2158,17 @@ class RawSensorCapturer(private val context: Context) : RawCapturer {
                 tap.sink(rawCrop(bytes, rowStride, pixelStride, black, tap.cropW, tap.cropH), meta)
             }
         }
-        return Decoded(RawFrame(out, outWidth, outHeight, cfaPattern, maxDn,
-            sensorOrientation, calibration.first.copyOf(), calibration.second.copyOf()), meta)
+        val frame = RawFrame(out, outWidth, outHeight, cfaPattern, maxDn,
+            sensorOrientation, calibration.first.copyOf(), calibration.second.copyOf())
+        if (satCount && streamFormat != ImageFormat.RAW10 && pixelStride == 2) {
+            val bins = IntArray(2 * RawFrame.SAT_BX * RawFrame.SAT_BY)
+            val mx = runCatching {
+                NativeTensorPreprocessor.countSaturated(bytes, bytes.position(), width, height, rowStride, pixelStride,
+                    maxDn.toInt(), RawFrame.SAT_BX, RawFrame.SAT_BY, bins)
+            }.getOrDefault(-1)
+            if (mx >= 0) { frame.satBins = bins; frame.rawMax = mx }
+        }
+        return Decoded(frame, meta)
     }
 
     /** Centre crop of raw pixels, NOT binned, black removed per CFA channel, signed. The

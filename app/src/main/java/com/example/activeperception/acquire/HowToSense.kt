@@ -114,6 +114,37 @@ object HowToSense {
         return Stats(Array(25) { per[it][0] }, Array(25) { per[it][1] })
     }
 
+    /** [stats] of picture rows [rows] only, as sums not yet divided by a grid cell's pixels: rows
+     *  split into bands of whole grid rows can run on separate threads; [mergeStats] adds them up.
+     *  [pic] needs only those rows filled. */
+    fun statsSums(pic: DoubleArray, base: Int, rows: IntRange): Stats {
+        val byRatio = HashMap<Double, Array<DoubleArray>>()
+        val per = Array(25) { c ->
+            byRatio.getOrPut(exposure(c) / exposure(base)) {
+                val r = exposure(c) / exposure(base)
+                val b = DoubleArray(N); val s = DoubleArray(N)
+                for (y in rows) {
+                    val row = (y / CS) * GX
+                    for (x in 0 until W) {
+                        val v = pic[y * W + x] * r
+                        val k = row + x / CS
+                        b[k] += min(v, 1.0)
+                        if (v >= CLIP) s[k] += 1.0
+                    }
+                }
+                arrayOf(b, s)
+            }
+        }
+        return Stats(Array(25) { per[it][0] }, Array(25) { per[it][1] })
+    }
+
+    /** [stats] from the [statsSums] of disjoint row bands covering the picture. */
+    fun mergeStats(parts: List<Stats>): Stats {
+        val n = (CS * CS).toDouble()
+        return Stats(Array(25) { c -> DoubleArray(N) { k -> parts.sumOf { it.bright[c][k] } / n } },
+            Array(25) { c -> DoubleArray(N) { k -> parts.sumOf { it.clip[c][k] } / n } })
+    }
+
     private fun gridOf(pic: DoubleArray, r: Double, cells: BooleanArray?): Array<DoubleArray> {
         val b = DoubleArray(N)
         val s = DoubleArray(N)
@@ -356,6 +387,146 @@ object HowToSense {
         for (i in 0 until curve.bins) { val d = wb[best][i] - wb[cur][i]; t += d * d * curve.v[i] }
         val thr = sqrt(t)
         return Choice(e, best, thr, if (best != cur && e[best] - e[cur] > thr) best else cur)
+    }
+
+    // ---- second picture (app request 2026-11-26 section 2) ----
+
+    /** How a second picture is made from reads already taken at the key setting. */
+    enum class SecondPath(val tag: String) {
+        /** The key read itself at another digital ratio (k = 1). */
+        DIGITAL("digital"),
+        /** k reads with no gap between exposures (1/60, 1/30) added as they are. */
+        GAPFREE_SUM("gapfree_sum"),
+        /** k reads with gaps (1/240, 1/120), the older ones moved onto the key, then added. */
+        ALIGNED_SUM("aligned_sum"),
+        /** Another read at the key's cell, detected on its own and merged by NMS. */
+        OTHER_READ("other_read")
+    }
+
+    /** One candidate: lattice [cell] (the key's own for [SecondPath.OTHER_READ]), [k] reads, the
+     *  three sums of its value (a = sum W P_key, m = sum W max(P_c - P_key, 0), i = sum W (1 - P_key)
+     *  P_c), the [lambda] it was valued at, its value [em] = a + lambda m + (1 - lambda) i, and
+     *  whether the reads at hand reach it. */
+    class SecondCand(val cell: Int, val k: Int, val path: SecondPath, val a: Double, val m: Double, val i: Double,
+                     val lambda: Double, val em: Double, val feasible: Boolean)
+
+    /** [best]: the largest Em of all candidates; [pick]: the largest the reads at hand reach
+     *  (null when none does); [note]: why they differ. */
+    class SecondChoice(val cands: List<SecondCand>, val best: SecondCand?, val pick: SecondCand?, val note: String)
+
+    /**
+     * The second picture's cell (request 2026-11-26 section 2). Candidates: every cell the key read
+     * and the reads before it at its setting reach (shutter the key's or up to [maxSteps] steps
+     * longer: sums of k = 1, 2, 4 reads; any ISO; not the key's cell), and one other read at the
+     * key's cell.
+     *
+     * P per grid cell = curve(blur, brightness) x clip factor, as [choose], where for candidate c
+     *  - brightness: c's ([Stats.bright] of c, computed from the key picture);
+     *  - blur: k = 1, the key read's shutter; a gap-free sum, k x the key's (c's own shutter); an
+     *    aligned sum, one key read's plus [alignedExtraBlur] (car lengths);
+     *  - clipped share: c's ([Stats.clip]), plus [rawSat] (the key read's RAW pixels at the white
+     *    level) when c's exposure is below the key's by more than [CLIP]: those pixels sit at 1 in
+     *    the key picture, so c's share no longer counts them, but no picture made from this read can
+     *    bring them back (saturation inheritance). Pixels clipped only by the key's digital gain do
+     *    come back and are not added.
+     * The other read has P_c = P_key. Em = A + lambda M + (1 - lambda) I; k = 1 digital is always
+     * valued at lambda = 1 (the key read's own noise). [readsAvail] = consecutive reads at the key's
+     * setting up to and including the key; [otherRead] = another read at the key's cell exists.
+     * Pick: the largest Em among reachable candidates; ties go to the larger k, then the ISO nearer
+     * the key's, then the lower ISO.
+     */
+    fun second(curve: Curve, st: Stats, speed: DoubleArray, w: DoubleArray, size: DoubleArray, key: Int,
+               rawSat: DoubleArray, gapFree: Boolean, readsAvail: Int, otherRead: Boolean,
+               lambda: Double = 1.0, alignedExtraBlur: Double = 0.0, maxSteps: Int = 2): SecondChoice {
+        val sk = key % 5
+        fun p(blur: Double, bright: Double, clip: Double) = curve.p[curve.bin(blur, bright)] * curve.factor(clip)
+        val pKey = DoubleArray(N) { x ->
+            if (w[x] == 0.0) 0.0 else p(speed[x] / DENS[sk] / size[x], st.bright[key][x], st.clip[key][x])
+        }
+        val cands = ArrayList<SecondCand>()
+        fun add(cell: Int, k: Int, path: SecondPath, pc: (Int) -> Double, feasible: Boolean) {
+            var a = 0.0; var m = 0.0; var i = 0.0
+            for (x in 0 until N) {
+                if (w[x] == 0.0) continue
+                val pk = pKey[x]; val q = pc(x)
+                a += w[x] * pk; m += w[x] * max(q - pk, 0.0); i += w[x] * (1 - pk) * q
+            }
+            val lam = if (path == SecondPath.DIGITAL) 1.0 else lambda
+            cands += SecondCand(cell, k, path, a, m, i, lam, a + lam * m + (1 - lam) * i, feasible)
+        }
+        for (c in 0 until 25) {
+            val steps = c % 5 - sk
+            if (c == key || steps < 0 || steps > maxSteps) continue
+            val k = 1 shl steps
+            val path = if (steps == 0) SecondPath.DIGITAL else if (gapFree) SecondPath.GAPFREE_SUM else SecondPath.ALIGNED_SUM
+            val inherit = exposure(c) / exposure(key) < CLIP
+            add(c, k, path, { x ->
+                val blur = when (path) {
+                    SecondPath.GAPFREE_SUM -> speed[x] / DENS[c % 5] / size[x]
+                    SecondPath.ALIGNED_SUM -> speed[x] / DENS[sk] / size[x] + alignedExtraBlur
+                    else -> speed[x] / DENS[sk] / size[x]
+                }
+                val clip = if (inherit) min(1.0, st.clip[c][x] + rawSat[x]) else st.clip[c][x]
+                p(blur, st.bright[c][x], clip)
+            }, k <= readsAvail)
+        }
+        add(key, 1, SecondPath.OTHER_READ, { x -> pKey[x] }, otherRead)
+        val best = pickSecond(cands, key) { true }
+        val pick = pickSecond(cands, key) { it.feasible }
+        val note = when {
+            best == null -> "no candidate"
+            pick == null -> "no candidate the reads at hand reach"
+            pick !== best -> "best ${Duel.ISOS[best.cell / 5]} x 1/${DENS[best.cell % 5]} (${best.path.tag}) needs " +
+                "${best.k} reads, $readsAvail at hand" + if (best.path == SecondPath.OTHER_READ) " (no other read)" else ""
+            else -> ""
+        }
+        return SecondChoice(cands, best, pick, note)
+    }
+
+    /** The candidate of [cands] that [ok] allows with the largest Em; ties go to the larger k, then
+     *  the ISO nearer the key's ([key]), then the lower ISO. Null when [ok] allows none. */
+    fun pickSecond(cands: List<SecondCand>, key: Int, ok: (SecondCand) -> Boolean): SecondCand? {
+        fun better(x: SecondCand, y: SecondCand?): Boolean {
+            if (y == null) return true
+            if (x.em > y.em + 1e-12) return true
+            if (x.em < y.em - 1e-12) return false
+            if (x.k != y.k) return x.k > y.k
+            val dx = kotlin.math.abs(x.cell / 5 - key / 5); val dy = kotlin.math.abs(y.cell / 5 - key / 5)
+            if (dx != dy) return dx < dy
+            return x.cell / 5 < y.cell / 5
+        }
+        var out: SecondCand? = null
+        for (c in cands) if (ok(c) && better(c, out)) out = c
+        return out
+    }
+
+    /**
+     * The key read's RAW-saturated share per grid cell, from [bins] ([binsX] x [binsY] pairs of
+     * saturated / all pixels over the un-oriented sensor of [sensorW] x [sensorH] pixels). Each bin
+     * is placed by its centre: rotated by [orientation] (clockwise, as the formation does), divided
+     * by 4 (each 4 x 4 sensor block is one picture pixel before scaling), times [scale], plus
+     * [padX] / [padY] (the letterbox); the picture's grid starts at row [top] of the letterbox.
+     */
+    fun rawSatCells(bins: IntArray, binsX: Int, binsY: Int, sensorW: Int, sensorH: Int, orientation: Int,
+                    scale: Double, padX: Double, padY: Double, top: Int): DoubleArray {
+        val sat = DoubleArray(N); val all = DoubleArray(N)
+        val deg = (orientation % 360 + 360) % 360
+        for (by in 0 until binsY) for (bx in 0 until binsX) {
+            val b = by * binsX + bx
+            if (bins[2 * b + 1] == 0) continue
+            val sx = (bx + 0.5) * sensorW / binsX; val sy = (by + 0.5) * sensorH / binsY
+            val (ox, oy) = when (deg) {
+                90 -> Pair(sensorH - sy, sx)
+                180 -> Pair(sensorW - sx, sensorH - sy)
+                270 -> Pair(sy, sensorW - sx)
+                else -> Pair(sx, sy)
+            }
+            val px = ox / 4.0 * scale + padX; val py = oy / 4.0 * scale + padY - top
+            val gx = floor(px / CS).toInt(); val gy = floor(py / CS).toInt()
+            if (gx !in 0 until GX || gy !in 0 until GY) continue
+            sat[gy * GX + gx] += bins[2 * b].toDouble(); all[gy * GX + gx] += bins[2 * b + 1].toDouble()
+        }
+        return DoubleArray(N) { if (all[it] > 0) sat[it] / all[it] else 0.0 }
     }
 
     fun median(v: List<Double>): Double {

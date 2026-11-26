@@ -961,7 +961,9 @@ class MeasurementActivity : AppCompatActivity() {
         val offRegime = (offloadRegime.selectedItem?.toString() ?: "clear").ifBlank { "clear" }
         val selectConf = confThreshSpinner.selectedItem?.toString()?.toFloatOrNull() ?: 0.25f
         displayConfThreshold = selectConf
-        val sess = sessionTag()
+        // 2026-11-27: every experiment runs the indoor lattice (ISO 100-1600, as SoS); the picker is
+        // ignored unless --es v2_session names another (11-04 baselines ran outdoor_night by mistake).
+        val sess = intent?.getStringExtra("v2_session") ?: "indoor"
         val plat = platformTag()
         val pairSnap = pairingSnap()
         applyMountOffset()
@@ -1687,12 +1689,19 @@ class MeasurementActivity : AppCompatActivity() {
         launchLapFallbackS = int("lap_fallback_s")
         launchLapStartDelayS = int("lap_start_delay_s")
         launchCollectFrames = int("collect_frames")
+        // 2026-11-26: B (output clock, ms), the tick record (on / off, period ms) and SoS's lambda, for
+        // every run of this launch (a lap session included).
+        launchPeriodMs = int("period_ms")
+        launchTickMs = int("tick_ms")
+        launchTickRecord = if (i.hasExtra("tick_record")) i.getBooleanExtra("tick_record", true) else null
+        launchSosLambda = if (i.hasExtra("sos_lambda")) i.getFloatExtra("sos_lambda", 1f).toDouble() else null
         launchSaveImages = if (i.hasExtra("save_images")) i.getBooleanExtra("save_images", true) else null
         launchFocusDiopters = i.getStringExtra("focus_dpt")?.let {
             if (it.equals("af", ignoreCase = true)) Float.NaN else it.toFloatOrNull()
         }
         for (key in listOf("lap_plan", "lap_repeats", "lap_leadin_s", "lap_fallback_s",
-                "lap_start_delay_s", "collect_frames", "save_images", "focus_dpt")) {
+                "lap_start_delay_s", "collect_frames", "save_images", "focus_dpt",
+                "period_ms", "tick_ms", "tick_record", "sos_lambda")) {
             i.removeExtra(key)
         }
     }
@@ -1701,9 +1710,15 @@ class MeasurementActivity : AppCompatActivity() {
         launchLapPlan = null; launchLapRepeats = null; launchLapLeadInS = null
         launchLapFallbackS = null; launchLapStartDelayS = null; launchCollectFrames = null
         launchSaveImages = null; launchFocusDiopters = null
+        launchPeriodMs = null; launchTickMs = null; launchTickRecord = null; launchSosLambda = null
         presetRunCap = null; presetSaveImages = null; presetRunActive = false
         ExperimentSession.lighting = ""; ExperimentSession.session = ""
     }
+
+    private var launchPeriodMs: Int? = null
+    private var launchTickMs: Int? = null
+    private var launchTickRecord: Boolean? = null
+    private var launchSosLambda: Double? = null
 
     /** One choice of the experiment selector above the Lap session button: either a lap
      *  plan (method:laps,... repeated [repeats] times) or a single static [run] with an
@@ -1749,7 +1764,7 @@ class MeasurementActivity : AppCompatActivity() {
      *  method is sense (2026-11-04: app spec 2026-11-03, MeasurementController.runSense); the
      *  2026-10-29 comparison ran addl_3_sep_every, still startable by lap_plan, as is the serial
      *  MAIN_PLAN above. */
-    private val PAR_MAIN_METHODS = listOf("sense", "par_ae_phone", "par_prop_c", "par_physsweep_fast",
+    private val PAR_MAIN_METHODS = listOf("sos", "par_ae_phone", "par_physsweep_fast",
         "par_shin_nm", "par_nae", "par_fixed_1600_240")
     /** Two rounds since 2026-11-04 (14 runs, 4 laps a method, ~6.3 min a lighting at the fast
      *  Limo): the 10-29 lap-to-lap spread puts the nearest bright and dim differences at ~2.2
@@ -1818,11 +1833,11 @@ class MeasurementActivity : AppCompatActivity() {
         // Main tab: the Duel experiment, one press per lighting (5 s countdown, a lead-in
         // lap, then 24 runs; one beep at the start, three at the end).
         R.id.expMainBright to LapPreset("main (parallel), bright", PAR_MAIN_PLAN, 1, lighting = "bright",
-            sessionTag = "par_main_sense"),
+            sessionTag = "par_main_sos"),
         R.id.expMainDim to LapPreset("main (parallel), dim", PAR_MAIN_PLAN, 1, lighting = "dim",
-            sessionTag = "par_main_sense"),
+            sessionTag = "par_main_sos"),
         R.id.expMainDark to LapPreset("main (parallel), dark", PAR_MAIN_PLAN, 1, lighting = "dark",
-            sessionTag = "par_main_sense"),
+            sessionTag = "par_main_sos"),
         // Check tab (2026-11-12): the alignment A/B, one minute of sense with every output summed
         // and each sum aligned again on the 10-29 tile subset (MeasurementController.runSense alignAb).
         R.id.expTrackTest to LapPreset("align A/B, bright", run = "sense_ab", cap = 600, delayS = 5, lighting = "bright"),
@@ -1844,9 +1859,9 @@ class MeasurementActivity : AppCompatActivity() {
         // 3200/6400 (collect_cf2, 2026-10-28) with the pressed lighting in every manifest, as
         // Main does: 150 moments (~1.7 s each, ~4.5 min, ~13 laps of the slowed Limo; the first
         // bright record has 225). The plain collect_cf stays on the Old tab.
-        R.id.expRecordBright to LapPreset("record, bright", run = "collect_cf2", cap = 150, delayS = 5, lighting = "bright"),
-        R.id.expRecordDim to LapPreset("record, dim", run = "collect_cf2", cap = 150, delayS = 5, lighting = "dim"),
-        R.id.expRecordDark to LapPreset("record, dark", run = "collect_cf2", cap = 150, delayS = 5, lighting = "dark"),
+        R.id.expRecordBright to LapPreset("record cf linear, bright", run = "collect_cf_lin", cap = 150, delayS = 5, lighting = "bright"),
+        R.id.expRecordDim to LapPreset("record cf linear, dim", run = "collect_cf_lin", cap = 150, delayS = 5, lighting = "dim"),
+        R.id.expRecordDark to LapPreset("record cf linear, dark", run = "collect_cf_lin", cap = 150, delayS = 5, lighting = "dark"),
         // Phone AE alone for ~40-50 s (300 frames, some 3-4 laps), made 2026-10-16 to measure
         // what AE chooses in a lighting the counterfactual record has but no AE run had.
         R.id.expAeCollect to LapPreset("phone AE alone, Limo", run = "ae_phone", cap = 300, delayS = 5)
@@ -1921,6 +1936,7 @@ class MeasurementActivity : AppCompatActivity() {
             "addl_3_sep_every" -> "proposed: key + up to 3 more every frame, separate"
             "sense" -> "proposed: sense (11-03), key + aligned sum after a trace"
             "sense_ab" -> "align A/B: sense, every output summed, two alignments"
+            "sos" -> "proposed: SoS (11-26), key output first, second picture within the slot"
             "sense_core" -> "sense (Main tab form) with the core record"
             "fixed_1600_240" -> "reference: fixed 1600 · 1/240"
             "nae" -> "baseline: Neural-AE"
@@ -1932,6 +1948,8 @@ class MeasurementActivity : AppCompatActivity() {
             "collect55_ab" -> "collect: 5×5 A/B"
             "collect_cf" -> "collect: counterfactual"
             "collect_cf2" -> "collect: counterfactual + tracking sums"
+            "collect_cf3" -> "collect: counterfactual + every read + aligned short sums (11-27)"
+            "collect_cf_lin" -> "collect: counterfactual as exact linear pictures (11-27)"
             "readnoise" -> "read noise"
             else -> method
         }
@@ -1952,17 +1970,22 @@ class MeasurementActivity : AppCompatActivity() {
         val base = if (lapSession != null) lapCollectBlockOrdinal else -1
         val tag = when (kind) {
             "collect55" -> "collect_5x5"; "collect55_ab" -> "collect_5x5_ab"
-            "collect_cf" -> "collect_cf"; "collect_cf2" -> "collect_cf2"; else -> "collect_5x3"
+            "collect_cf" -> "collect_cf"; "collect_cf2" -> "collect_cf2"; "collect_cf3" -> "collect_cf3"
+            "collect_cf_lin" -> "collect_cf_lin"
+            else -> "collect_5x3"
         }
         start(tag) {
             val controller = mc!!
             controller.collectBaseOverride = base
             when (kind) {
                 // claim 1 on prop_c's lattice; _ab alternates the old and new image pipeline
-                "collect55", "collect55_ab", "collect_cf", "collect_cf2" ->
+                "collect55", "collect55_ab", "collect_cf", "collect_cf2", "collect_cf3", "collect_cf_lin" ->
                     controller.runCollect55(cap, kind == "collect55_ab", ::post, ::showFrame,
-                        counterfactual = kind == "collect_cf" || kind == "collect_cf2",
-                        aligned = kind == "collect_cf2")
+                        counterfactual = kind == "collect_cf" || kind == "collect_cf2" || kind == "collect_cf3" ||
+                            kind == "collect_cf_lin",
+                        aligned = kind == "collect_cf2",
+                        perRead = kind == "collect_cf3", alignShort = kind == "collect_cf3",
+                        linear = kind == "collect_cf_lin")
                 else -> controller.runCollect53(cap, ::post, ::showFrame)
             }
         }
@@ -1970,7 +1993,7 @@ class MeasurementActivity : AppCompatActivity() {
 
     private fun isCollect(method: String) =
         method == "collect" || method == "collect55" || method == "collect55_ab" ||
-            method == "collect_cf" || method == "collect_cf2"
+            method == "collect_cf" || method == "collect_cf2" || method == "collect_cf3" || method == "collect_cf_lin"
 
     /** Starts a lap session, or stops the one in progress. The plan and its timeouts come
      *  from the launch intent when given, otherwise from LapSession's defaults. */
@@ -2010,8 +2033,9 @@ class MeasurementActivity : AppCompatActivity() {
         if (plan.isEmpty()) { post("lap plan is empty"); return }
         // Duel2 cannot start without its tolerance curves; refuse the whole session up front
         // rather than let its blocks silently not start while the laps are counted.
-        val curvesNeeded = plan.filter { it.method.startsWith("duel2") || it.method.startsWith("addl_") || it.method == "sense" }
-            .map { if (it.method == "sense") SENSE_CURVE_FILE else if (it.method.startsWith("addl_")) duelCurveFile(true)
+        val curvesNeeded = plan.filter { it.method.startsWith("duel2") || it.method.startsWith("addl_") ||
+                it.method == "sense" || it.method == "sos" }
+            .map { if (it.method == "sense" || it.method == "sos") SENSE_CURVE_FILE else if (it.method.startsWith("addl_")) duelCurveFile(true)
                 else duelCurveFile(it.method.substringBefore('_').trimEnd('m').endsWith("g")) }.distinct()
         val missing = curvesNeeded.filter { f -> runCatching {
                 HowToSense.Curve.parse(assets.open(f).bufferedReader().use { it.readText() })
@@ -2221,6 +2245,23 @@ class MeasurementActivity : AppCompatActivity() {
         // key + aligned 2-read sum after a key trace. Desk tests, once then forgotten:
         // --ez sense_every true (every output detects the sum), --ei addl_start_cell c.
         // sense_ab (the Check tab's A/B buttons): sense with every output summed and the alignment A/B.
+        // SoS, deadline first (app request 2026-11-26). Desk tests: --ez sos_every true (look at a
+        // second picture after every key, once), --ei addl_start_cell c; --ef sos_lambda (launch).
+        if (cmd == "sos") {
+            val curveFile = SENSE_CURVE_FILE
+            val curve = runCatching {
+                HowToSense.Curve.parse(assets.open(curveFile).bufferedReader().use { it.readText() })
+            }.getOrElse { post("sos needs assets/$curveFile: ${it.message}"); return }
+            val cap = launchCollectFrames ?: presetRunCap ?: NO_FRAME_CAP
+            val every = intent?.getBooleanExtra("sos_every", false) == true
+            intent?.removeExtra("sos_every")
+            val forced = intent?.getIntExtra("addl_start_cell", -1)?.takeIf { it in 0 until 25 }
+            intent?.removeExtra("addl_start_cell")
+            val lambda = launchSosLambda ?: 1.0
+            start(cmd) { mc!!.runSos(curve, cap, ::post, ::onFrameWithOffload, startCellOverride = forced,
+                curveFile = curveFile, lambda = lambda, everyFrameSecond = every) }
+            return
+        }
         // sense_core (the Check tab's cores button): sense as in the Main tab, with the core record.
         if (cmd == "sense" || cmd == "sense_ab" || cmd == "sense_core") {
             val curveFile = SENSE_CURVE_FILE
@@ -2266,7 +2307,7 @@ class MeasurementActivity : AppCompatActivity() {
         // The Duel experiments' fixed reference cell: ISO 1600 x 1/240 s on the v2 lattice.
         if (cmd == "fixed_1600_240") {
             val cap = launchCollectFrames ?: presetRunCap ?: NO_FRAME_CAP
-            start(cmd) { mc!!.runFixedLattice(1600, 4167, cap, ::post, ::showFrame) }
+            start(cmd) { mc!!.runFixedLattice(1600, 4167, cap, ::post, ::onFrameWithOffload) }
             return
         }
         // Sense-well is compared at P = 5 (spec); the period radio is screen state that an
@@ -2560,11 +2601,14 @@ class MeasurementActivity : AppCompatActivity() {
         showFrame(bmp, dets, iso, expUs)
         offloader?.takeIf { offloadAll || mc?.lastRoutingDecision?.shouldOffload == true }?.let { o ->
             val frameIdx = mc?.lastFrameIdx ?: 0
+            val c = mc
+            val meta = OffloadClient.SendMeta(c?.lastOutputMethod ?: "", c?.lastOutputReadTs ?: -1L,
+                c?.lastOutputNs ?: -1L, android.os.SystemClock.elapsedRealtimeNanos())
             displayIoExecutor.execute {
                 val jpeg = ByteArrayOutputStream()
                     .also { bmp.compress(Bitmap.CompressFormat.JPEG, OffloadClient.JPEG_QUALITY, it) }
                     .toByteArray()
-                o.offload(frameIdx, jpeg)
+                o.offload(frameIdx, jpeg, meta = meta)
             }
         }
     }
@@ -2661,6 +2705,12 @@ class MeasurementActivity : AppCompatActivity() {
         // the main tab's lap sessions turn it on for each of their runs (LapPreset.netProbe).
         val netProbeNow = intent?.getBooleanExtra("net_probe", false) == true || sessionNetProbe
         val netProbeUrl = intent?.getStringExtra("net_probe_url") ?: "http://147.46.244.63:8000"
+        // B and the tick record (2026-11-26): the tick record runs beside every parallel run and SoS,
+        // not beside Sense-well (not in the comparison's tick scoring); --ez tick_record overrides.
+        val periodNow = (launchPeriodMs ?: 100).toLong().coerceAtLeast(20L)
+        val tickMsNow = (launchTickMs ?: 100).toLong().coerceAtLeast(20L)
+        val senseWell = modeTag == "prop_c" || modeTag.startsWith("proposed")
+        val tickNow = (launchTickRecord ?: (par || modeTag == "sos")) && !senseWell
         if (runActive) { post("busy — stop first"); return }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED) { post("no camera permission"); return }
@@ -2670,7 +2720,9 @@ class MeasurementActivity : AppCompatActivity() {
         val offRegime = (offloadRegime.selectedItem?.toString() ?: "clear").ifBlank { "clear" }
         val selectConf = (confThreshSpinner.selectedItem?.toString()?.toFloatOrNull()) ?: 0.25f
         displayConfThreshold = selectConf
-        val sess = sessionTag()
+        // 2026-11-27: every experiment runs the indoor lattice (ISO 100-1600, as SoS); the picker is
+        // ignored unless --es v2_session names another (11-04 baselines ran outdoor_night by mistake).
+        val sess = intent?.getStringExtra("v2_session") ?: "indoor"
         val plat = platformTag()
         val pairSnap = pairingSnap()
         val saveImagesNow = launchSaveImages ?: presetSaveImages ?: true
@@ -2708,6 +2760,9 @@ class MeasurementActivity : AppCompatActivity() {
                 mcLocal.parallelCapture = par
                 mcLocal.legacyCapture = legacy
                 mcLocal.decodeAll = decodeAllNow
+                mcLocal.outputPeriodMs = periodNow
+                mcLocal.tickPeriodMs = tickMsNow
+                mcLocal.tickRecord = tickNow
                 mcLocal.appFilesDir = getExternalFilesDir(null)
                 raw.fixedFocusDiopters = focusNow
                 mc = mcLocal

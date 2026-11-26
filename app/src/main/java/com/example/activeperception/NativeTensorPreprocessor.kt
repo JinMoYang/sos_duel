@@ -54,4 +54,21 @@ object NativeTensorPreprocessor {
         destination: IntArray,
         mode: Int
     ): Boolean
+
+    /** RAW saturation (2026-11-26): per bin of a [binsX] x [binsY] grid over the 16-bit RAW image
+     *  (row-major, un-oriented), out[2 b] = pixels >= [threshold], out[2 b + 1] = pixels. Returns the
+     *  largest RAW value seen, -1 on bad input (pixelStride must be 2). */
+    external fun countSaturated(
+        source: ByteBuffer, sourceByteOffset: Int,
+        width: Int, height: Int, rowStrideBytes: Int, pixelStrideBytes: Int,
+        threshold: Int, binsX: Int, binsY: Int, out: IntArray
+    ): Int
+
+    /** Linear picture (2026-11-27, collect_cf_lin): [frame] resampled as the fused fill's mode 0
+     *  (orientation, area average) but stopped before gain, clip and sRGB; int16 RGB of 8 x the
+     *  linear value, content only (nw x nh), rows [outputYStart, outputYEnd). */
+    external fun fillLinearX8(
+        frame: IntArray, bayerWidth: Int, bayerHeight: Int, cfaPattern: String, orientation: Int,
+        imageSize: Int, outputYStart: Int, outputYEnd: Int, destination: ShortArray
+    ): Boolean
 }

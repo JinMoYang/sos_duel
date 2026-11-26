@@ -40,7 +40,9 @@ class OffloadClient(
     private val octet = "application/octet-stream".toMediaType()
 
     private val inFlight = AtomicInteger(0)
-    var maxInFlight = 2                    // backpressure cap on outstanding requests
+    /** Backpressure cap on outstanding requests (8 from 2026-11-27: every output is sent and
+     *  recorded, so a slow reply should rarely drop the next; drops are logged). */
+    var maxInFlight = 8
 
     private val logFile = File(logDir, "offload_log.csv")
     private val logLock = Any()
@@ -53,7 +55,8 @@ class OffloadClient(
         // echoed back by the server, which may differ from the one requested.
         if (!logFile.exists()) logFile.writeText(
             "sent_epoch_ms,recv_epoch_ms,frame_id,current_frame,staleness," +
-            "bytes,roundtrip_ms,server_ms,infer_ms,injected_ms,regime,n_cloud_det,ok\n")
+            "bytes,roundtrip_ms,server_ms,infer_ms,injected_ms,regime,n_cloud_det,ok," +
+            "method,read_ts_ns,t_output_ns,t_queued_ns,t_sent_ns,t_recv_ns,net_ms\n")
         if (!detsFile.exists()) detsFile.createNewFile()
         writeMeta()
     }
@@ -67,8 +70,19 @@ class OffloadClient(
             .put("connect_timeout_s", 2)
             .put("read_timeout_s", 10)
             .put("connection_pool_max", 4)
+            .put("use", "record only (2026-11-27): the reply never changes the method's output or timing")
+            .put("clock", "t_*_ns on SystemClock.elapsedRealtimeNanos, the clock of frames.csv, ticks.jsonl and " +
+                "the sensor timestamps (read_ts_ns); t_output_ns the output's decided time, t_queued_ns when the " +
+                "picture was handed over for JPEG encoding, t_sent_ns when the request was enqueued, t_recv_ns when " +
+                "the reply arrived; net_ms = roundtrip_ms - server_ms (the network share, for post-hoc latency models)")
+            .put("picture", "the output's 640 letterbox detector input (as img/), JPEG quality $JPEG_QUALITY; " +
+                "SoS: its key picture")
         metaFile.writeText(meta.toString(2))
     }
+
+    /** What the sent picture is: the output's method, its read's sensor time, the output's decided
+     *  time and when the picture was handed over (all elapsedRealtimeNanos). */
+    class SendMeta(val method: String, val readTs: Long, val tOutputNs: Long, val tQueuedNs: Long)
 
     data class CloudResult(
         val frameId: Int, val boxes: List<FloatArray>, val confs: List<Float>,
@@ -87,15 +101,20 @@ class OffloadClient(
      * Fire-and-forget offload. Returns false if dropped by backpressure.
      * [onResult] runs on a background thread ~k frames later; the CSV row is logged either way.
      */
-    fun offload(frameId: Int, jpeg: ByteArray, onResult: ((CloudResult) -> Unit)? = null): Boolean {
+    fun offload(frameId: Int, jpeg: ByteArray, onResult: ((CloudResult) -> Unit)? = null,
+                meta: SendMeta? = null): Boolean {
+        fun tail(tSent: Long, tRecv: Long, net: Double) = listOf(meta?.method ?: "", meta?.readTs ?: -1L,
+            meta?.tOutputNs ?: -1L, meta?.tQueuedNs ?: -1L, tSent, tRecv, if (net.isNaN()) "" else "%.2f".format(net))
         if (inFlight.get() >= maxInFlight) {
+            val now = android.os.SystemClock.elapsedRealtimeNanos()
             logRow(System.currentTimeMillis(), 0, frameId, currentFrame(), -1,
-                   jpeg.size, 0.0, 0.0, 0.0, 0.0, regime, 0, "dropped")
+                   jpeg.size, 0.0, 0.0, 0.0, 0.0, regime, 0, "dropped", tail(now, -1L, Double.NaN))
             return false
         }
         inFlight.incrementAndGet()
         val sentMs = System.currentTimeMillis()
         val tSend = System.nanoTime()
+        val tSentNs = android.os.SystemClock.elapsedRealtimeNanos()
         val req = Request.Builder()
             .url("$serverUrl/detect")
             .header("X-Frame-Id", frameId.toString())
@@ -106,7 +125,8 @@ class OffloadClient(
             override fun onFailure(call: Call, e: IOException) {
                 inFlight.decrementAndGet()
                 logRow(sentMs, System.currentTimeMillis(), frameId, currentFrame(), -1,
-                       jpeg.size, 0.0, 0.0, 0.0, 0.0, regime, 0, "fail")
+                       jpeg.size, 0.0, 0.0, 0.0, 0.0, regime, 0, "fail",
+                       tail(tSentNs, android.os.SystemClock.elapsedRealtimeNanos(), Double.NaN))
             }
             override fun onResponse(call: Call, response: Response) {
                 // The decrement MUST be in a finally. Anything thrown while parsing the body
@@ -116,6 +136,7 @@ class OffloadClient(
                 try {
                     response.use { resp ->
                         val tRecv = System.nanoTime()
+                        val tRecvNs = android.os.SystemClock.elapsedRealtimeNanos()
                         val rtMs = (tRecv - tSend) / 1e6
                         val recvMs = System.currentTimeMillis()
                         val j = JSONObject(resp.body?.string() ?: "{}")
@@ -137,7 +158,8 @@ class OffloadClient(
                         val regimeEcho = j.optString("regime", "")
                         logRow(sentMs, recvMs, frameId, cur, staleness,
                                jpeg.size, rtMs, srv, j.optDouble("infer_ms", 0.0),
-                               injected, regimeEcho.ifBlank { regime }, boxes.size, "ok")
+                               injected, regimeEcho.ifBlank { regime }, boxes.size, "ok",
+                               tail(tSentNs, tRecvNs, rtMs - srv))
                         // Raw JSONArrays pass straight through to preserve the server's
                         // coordinate space and class-id encoding.
                         val rec = JSONObject()
@@ -149,6 +171,10 @@ class OffloadClient(
                             .put("roundtrip_ms", rtMs)
                             .put("injected_ms", injected)
                             .put("regime", regimeEcho.ifBlank { regime })
+                            .put("method", meta?.method ?: "").put("read_ts_ns", meta?.readTs ?: -1L)
+                            .put("t_output_ns", meta?.tOutputNs ?: -1L).put("t_queued_ns", meta?.tQueuedNs ?: -1L)
+                            .put("t_sent_ns", tSentNs).put("t_recv_ns", tRecvNs).put("net_ms", rtMs - srv)
+                            .put("bytes", jpeg.size)
                             .put("boxes", ba ?: JSONArray())
                             .put("confs", ca ?: JSONArray())
                             .put("class_ids", cla ?: JSONArray())
@@ -160,7 +186,8 @@ class OffloadClient(
                     // (transport error) so the two are separable in offload_log.csv.
                     Log.w("Offload", "bad response for frame $frameId: ${e.message}")
                     logRow(sentMs, System.currentTimeMillis(), frameId, currentFrame(), -1,
-                           jpeg.size, 0.0, 0.0, 0.0, 0.0, regime, 0, "bad_response")
+                           jpeg.size, 0.0, 0.0, 0.0, 0.0, regime, 0, "bad_response",
+                           tail(tSentNs, android.os.SystemClock.elapsedRealtimeNanos(), Double.NaN))
                 } finally {
                     inFlight.decrementAndGet()
                 }
@@ -171,12 +198,13 @@ class OffloadClient(
 
     private fun logRow(sent: Long, recv: Long, fid: Int, cur: Int, stale: Int,
                        bytes: Int, rt: Double, srv: Double, inf: Double,
-                       injected: Double, regimeStr: String, ndet: Int, ok: String) {
+                       injected: Double, regimeStr: String, ndet: Int, ok: String,
+                       extra: List<Any> = emptyList()) {
         synchronized(logLock) {
             logFile.appendText(
                 "$sent,$recv,$fid,$cur,$stale,$bytes,${"%.2f".format(rt)}," +
                 "${"%.2f".format(srv)},${"%.2f".format(inf)},${"%.2f".format(injected)}," +
-                "$regimeStr,$ndet,$ok\n")
+                "$regimeStr,$ndet,$ok${if (extra.isEmpty()) "" else "," + extra.joinToString(",")}\n")
         }
     }
 

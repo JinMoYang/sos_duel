@@ -16,7 +16,19 @@ class RawFrame(
     val sensorOrientation: Int = 0,
     val whiteBalance: FloatArray = floatArrayOf(1f, 1f, 1f),
     val cameraToSrgb: DoubleArray = Formation.IDENTITY_3X3
-)
+) {
+    /** RAW saturation (2026-11-26), when the decode counted it: per bin of a [SAT_BX] x [SAT_BY]
+     *  grid over the sensor (row-major, un-oriented, before the 4x4 -> 2x2 binning), the pixels
+     *  at the white level and all pixels, as pairs; null when not counted. */
+    @Volatile var satBins: IntArray? = null
+    /** The largest RAW value seen when [satBins] was counted (-1 otherwise). */
+    @Volatile var rawMax: Int = -1
+
+    companion object {
+        const val SAT_BX = 64
+        const val SAT_BY = 48
+    }
+}
 
 /** Captures [nBurst] frames back-to-back at the given exposure/ISO with AE/AWB off. */
 interface RawCapturer {

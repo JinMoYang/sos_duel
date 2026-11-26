@@ -554,3 +554,134 @@ Java_com_example_activeperception_NativeTensorPreprocessor_tensorLaneToArgb(
     env->ReleasePrimitiveArrayCritical(destination_array, out, 0);
     return JNI_TRUE;
 }
+
+// RAW saturation (2026-11-26, SoS second picture): over a bins_x x bins_y grid of the sensor
+// (row-major, un-oriented), for every bin the count of 16-bit RAW pixels >= threshold and the
+// count of pixels, written to out[2 * bin] and out[2 * bin + 1]. Every pixel is read. Returns
+// the largest RAW value seen, or -1 on bad input (only pixel_stride 2 is handled).
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_activeperception_NativeTensorPreprocessor_countSaturated(
+        JNIEnv* env, jobject, jobject source, jint source_byte_offset,
+        jint width, jint height, jint row_stride, jint pixel_stride,
+        jint threshold, jint bins_x, jint bins_y, jintArray out_array) {
+    auto* base = static_cast<const uint8_t*>(env->GetDirectBufferAddress(source));
+    if (!base || !out_array || pixel_stride != 2 || bins_x <= 0 || bins_y <= 0 ||
+        width <= 0 || height <= 0) return -1;
+    if (env->GetArrayLength(out_array) < 2 * bins_x * bins_y) return -1;
+    auto* out = static_cast<jint*>(env->GetPrimitiveArrayCritical(out_array, nullptr));
+    if (!out) return -1;
+    std::fill(out, out + 2 * bins_x * bins_y, 0);
+    base += source_byte_offset;
+    const uint16_t thr = static_cast<uint16_t>(std::max(0, std::min(65535, static_cast<int>(threshold))));
+    const uint16x8_t vthr = vdupq_n_u16(thr);
+    uint16x8_t vmax = vdupq_n_u16(0);
+    uint16_t smax = 0;
+    std::vector<int> x_edge(bins_x + 1);
+    for (int b = 0; b <= bins_x; ++b) x_edge[b] = static_cast<int>(static_cast<long long>(b) * width / bins_x);
+    for (int y = 0; y < height; ++y) {
+        const int by = static_cast<int>(static_cast<long long>(y) * bins_y / height);
+        const auto* row = reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(y) * row_stride);
+        jint* row_bins = out + 2 * by * bins_x;
+        for (int bx = 0; bx < bins_x; ++bx) {
+            int x = x_edge[bx];
+            const int x1 = x_edge[bx + 1];
+            uint16x8_t vcount = vdupq_n_u16(0);
+            for (; x + 8 <= x1; x += 8) {
+                const uint16x8_t v = vld1q_u16(row + x);
+                vmax = vmaxq_u16(vmax, v);
+                vcount = vaddq_u16(vcount, vshrq_n_u16(vcgeq_u16(v, vthr), 15));
+            }
+            int count = static_cast<int>(vaddvq_u16(vcount));
+            for (; x < x1; ++x) {
+                const uint16_t v = row[x];
+                if (v > smax) smax = v;
+                if (v >= thr) ++count;
+            }
+            row_bins[2 * bx] += count;
+            row_bins[2 * bx + 1] += x1 - x_edge[bx];
+        }
+    }
+    env->ReleasePrimitiveArrayCritical(out_array, out, 0);
+    return static_cast<jint>(std::max(static_cast<int>(vmaxvq_u16(vmax)), static_cast<int>(smax)));
+}
+
+// Linear picture (2026-11-27, collect_cf_lin): one decoded frame resampled exactly as
+// fillFusedBayerSrgbRowStripe's mode 0 does (orientation, area average of whole quads), stopped
+// before the gain, the clip and the sRGB LUT. Writes the image content only (nw x nh, no
+// letterbox), rows [output_y_start, output_y_end), as int16 RGB of 8 x the linear value:
+// R and B = 8 x quad-sum / n, G = 8 x (G1 + G2 sum) / (2 n), n = the pixel's quad count. With
+// 1020 x 765 -> 640 x 480 every n is 1, 2 or 4, so the stored values are exact integers and a
+// sum of frames' linear pictures equals the linear picture of their sum.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_activeperception_NativeTensorPreprocessor_fillLinearX8(
+        JNIEnv* env, jobject, jintArray frame_array, jint bayer_width, jint bayer_height,
+        jstring cfa_string, jint orientation, jint image_size,
+        jint output_y_start, jint output_y_end, jshortArray destination) {
+    if (!frame_array || !cfa_string || !destination) return JNI_FALSE;
+    if (env->GetArrayLength(frame_array) < bayer_width * bayer_height) return JNI_FALSE;
+    const char* cfa = env->GetStringUTFChars(cfa_string, nullptr);
+    if (!cfa) return JNI_FALSE;
+    int r_site = -1, b_site = -1, g_sites[2] = {-1, -1}, gn = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (cfa[i] == 'R') r_site = i;
+        else if (cfa[i] == 'B') b_site = i;
+        else if (gn < 2) g_sites[gn++] = i;
+    }
+    env->ReleaseStringUTFChars(cfa_string, cfa);
+    if (r_site < 0 || b_site < 0 || gn != 2) return JNI_FALSE;
+    const int width = bayer_width / 2;
+    const int height = bayer_height / 2;
+    const int degrees = ((orientation % 360) + 360) % 360;
+    const int oriented_w = (degrees == 90 || degrees == 270) ? height : width;
+    const int oriented_h = (degrees == 90 || degrees == 270) ? width : height;
+    const float scale = std::min(static_cast<float>(image_size) / oriented_w,
+                                 static_cast<float>(image_size) / oriented_h);
+    const int nw = std::lround(oriented_w * scale);
+    const int nh = std::lround(oriented_h * scale);
+    if (env->GetArrayLength(destination) < nw * nh * 3) return JNI_FALSE;
+    auto span_lo = [](int d, int src, int dst) -> int {
+        return static_cast<int>((static_cast<long long>(d) * src) / dst);
+    };
+    std::vector<int> xs(nw), xe(nw);
+    for (int dx = 0; dx < nw; ++dx) {
+        xs[dx] = std::min(span_lo(dx, oriented_w, nw), oriented_w - 1);
+        xe[dx] = std::max(xs[dx] + 1, std::min(span_lo(dx + 1, oriented_w, nw), oriented_w));
+    }
+    auto* frame = static_cast<jint*>(env->GetPrimitiveArrayCritical(frame_array, nullptr));
+    auto* out = static_cast<jshort*>(env->GetPrimitiveArrayCritical(destination, nullptr));
+    if (!frame || !out) {
+        if (out) env->ReleasePrimitiveArrayCritical(destination, out, JNI_ABORT);
+        if (frame) env->ReleasePrimitiveArrayCritical(frame_array, frame, JNI_ABORT);
+        return JNI_FALSE;
+    }
+    const int offsets[4] = {0, 1, bayer_width, bayer_width + 1};
+    auto clamp16 = [](long long v) -> jshort {
+        return static_cast<jshort>(std::max(-32768LL, std::min(32767LL, v)));
+    };
+    const int begin = std::max(0, static_cast<int>(output_y_start));
+    const int end = std::min(nh, static_cast<int>(output_y_end));
+    for (int dy = begin; dy < end; ++dy) {
+        const int ys = std::min(span_lo(dy, oriented_h, nh), oriented_h - 1);
+        const int ye = std::max(ys + 1, std::min(span_lo(dy + 1, oriented_h, nh), oriented_h));
+        for (int dx = 0; dx < nw; ++dx) {
+            long long acc[3] = {0, 0, 0};
+            for (int oy = ys; oy < ye; ++oy) {
+                for (int ox = xs[dx]; ox < xe[dx]; ++ox) {
+                    const int p = source_index(ox, oy, width, height, degrees);
+                    const int base = ((p / width) * 2) * bayer_width + (p % width) * 2;
+                    acc[0] += frame[base + offsets[r_site]];
+                    acc[1] += frame[base + offsets[g_sites[0]]] + frame[base + offsets[g_sites[1]]];
+                    acc[2] += frame[base + offsets[b_site]];
+                }
+            }
+            const long long n = static_cast<long long>(ye - ys) * (xe[dx] - xs[dx]);
+            jshort* o = out + (static_cast<size_t>(dy) * nw + dx) * 3;
+            o[0] = clamp16(std::llround(8.0 * acc[0] / n));
+            o[1] = clamp16(std::llround(4.0 * acc[1] / n));
+            o[2] = clamp16(std::llround(8.0 * acc[2] / n));
+        }
+    }
+    env->ReleasePrimitiveArrayCritical(destination, out, 0);
+    env->ReleasePrimitiveArrayCritical(frame_array, frame, JNI_ABORT);
+    return JNI_TRUE;
+}
