@@ -2383,7 +2383,9 @@ class MeasurementController(
                /** How much the key's and the second picture's detections move together (request §2-3). */
                lambda: Double = 1.0,
                /** Desk tests only (no hesitations indoors): look at a second picture after every key. */
-               everyFrameSecond: Boolean = false) {
+               everyFrameSecond: Boolean = false,
+               /** Align every tile (the 11-26 form) instead of the tiles that matter. */
+               alignAll: Boolean = false) {
         val tfl = detector as? com.example.activeperception.acquire.TfliteYoloDetector
             ?: error("sos requires TfliteYoloDetector")
         require(!legacyCapture) { "sos runs on the repeating capture layer only" }
@@ -2430,6 +2432,11 @@ class MeasurementController(
             .put("key_rule", "as sense: How-to-Sense on the key picture, gyro curve, one read's blur, car prior; " +
                 "chosen after the slot's output on its own thread, applied at once (the repeating request is replaced)")
             .put("request_template", "PREVIEW (as the baselines' parallel stream)")
+            .put("align_tiles", if (alignAll) "all ${BurstAlign.TX} x ${BurstAlign.TY} tiles" else "2026-11-27: only " +
+                "the tiles that matter are tracked: the car prior's heaviest cells (HowToSense.flowCells, at most " +
+                "${HowToSense.MAX_FLOW_CELLS}; an even sample while the prior is empty) and the cells under this key's " +
+                "hesitation boxes; the other tiles take their neighbours' motion (BurstAlign.clean); the whole frame is " +
+                "still moved. Picture cells map to sensor tiles at orientation 0 / 180; other orientations track all")
             .put("warm_up", "before the first slot, off the clock: one decode, formation, detection, statistics " +
                 "and alignment on the first two reads (not an output)")
             .put("stats", "the key picture's statistics on the alignment pool beside the key detection, four bands")
@@ -2585,7 +2592,9 @@ class MeasurementController(
                 // A second warm alignment is the first sample of one alignment step (the first ran cold).
                 val tw2 = now()
                 val wp2 = wf.map { fr -> BurstAlign.pyramid(fr.bayer, fr.width, fr.height, alignPool) }
-                BurstAlign.moveBack(wf[0].bayer, wf[0].width, wf[0].height, BurstAlign.step(wp2[1], wp2[0], alignPool), alignPool)
+                val wTiles = if (alignAll) null else HowToSense.flowCells(DoubleArray(HowToSense.N) { 1.0 / HowToSense.N }).let { c ->
+                    when ((wf[0].sensorOrientation % 360 + 360) % 360) { 0 -> c; 180 -> BooleanArray(HowToSense.N) { t -> c[HowToSense.N - 1 - t] }; else -> null } }
+                BurstAlign.moveBack(wf[0].bayer, wf[0].width, wf[0].height, BurstAlign.step(wp2[1], wp2[0], alignPool, wTiles), alignPool)
                 push(alignStepTimes, ms(tw2))
                 src2.formLanesTensor(listOf(wf), doubleArrayOf(1.0))
             }.onFailure { android.util.Log.w("Sos", "warm-up failed", it) }
@@ -2690,6 +2699,24 @@ class MeasurementController(
                     out
                 }
                 val prevRead = sameCell.getOrNull(1)
+                // The tiles an aligned sum tracks: the prior's heaviest cells + this key's hesitation cells.
+                val orientK = (kf.sensorOrientation % 360 + 360) % 360
+                val alignCells: BooleanArray? = if (alignAll) null else {
+                    val c = HowToSense.flowCells(prior.prior())
+                    for (d in per0.weak) {
+                        val x0 = d.box[0] * mp0.scale + mp0.padX; val x1 = d.box[2] * mp0.scale + mp0.padX
+                        val y0 = d.box[1] * mp0.scale + mp0.padY - top; val y1 = d.box[3] * mp0.scale + mp0.padY - top
+                        for (gy in maxOf(0, (y0 / HowToSense.CS).toInt())..minOf(HowToSense.GY - 1, (y1 / HowToSense.CS).toInt()))
+                            for (gx in maxOf(0, (x0 / HowToSense.CS).toInt())..minOf(HowToSense.GX - 1, (x1 / HowToSense.CS).toInt()))
+                                c[gy * HowToSense.GX + gx] = true
+                    }
+                    c
+                }
+                val alignTiles: BooleanArray? = alignCells?.let { c -> when (orientK) {
+                    0 -> c
+                    180 -> BooleanArray(HowToSense.N) { t -> c[HowToSense.N - 1 - t] }
+                    else -> null
+                } }
                 val gapNs = prevRead?.let { key.ts - (it.ts + it.expUs * 1_000L) }
                 val gapFree = if (gapNs != null) gapNs <= SENSE_GAPFREE_NS else sIdx >= 2
                 if (look) {
@@ -2752,7 +2779,7 @@ class MeasurementController(
                                         val rs = listOf(kf) + olds.map { it.frame }
                                         val pyr = rs.map { fr -> BurstAlign.pyramid(fr.bayer, fr.width, fr.height, alignPool) }
                                         val acc = BurstAlign.accumulate((1 until rs.size).map { j ->
-                                            BurstAlign.step(pyr[j - 1], pyr[j], alignPool) })
+                                            BurstAlign.step(pyr[j - 1], pyr[j], alignPool, alignTiles) })
                                         val moved = acc.withIndex().map { (j, mv) ->
                                             val fr = rs[j + 1]
                                             RawFrame(BurstAlign.moveBack(fr.bayer, fr.width, fr.height, mv, alignPool),
@@ -2864,6 +2891,7 @@ class MeasurementController(
                     .put("version", SOS_VERSION).put("key_ts", key.ts).put("key_cell", keyCell).put("req_cell", reqCell)
                     .put("switching", switching).put("look", look).put("status", status).put("reason", reason)
                     .put("lambda", lambda).put("reads_avail", sameCell.size)
+                    .put("align_tiles", alignTiles?.count { it } ?: if (alignAll) BurstAlign.TX * BurstAlign.TY else JSONObject.NULL)
                     .put("gap_ms", gapNs?.let { Math.round(it / 1e3) / 1e3 } ?: JSONObject.NULL).put("gap_free", gapFree)
                     .put("candidates", choice?.let { c -> JSONArray().also { a ->
                         for (x in c.cands) a.put(JSONObject().put("iso", Duel.ISOS[x.cell / 5])

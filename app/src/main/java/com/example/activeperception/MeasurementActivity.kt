@@ -352,7 +352,11 @@ class MeasurementActivity : AppCompatActivity() {
             findViewById<android.widget.RadioButton>(pid).isChecked = true
         }
         intent.getStringExtra("run")?.let { cmd ->
-            btnStart.postDelayed({ launchRunnerCommand(cmd) }, 1500)
+            // 2026-11-27: `--ei run_delay_s N` counts down N s and beeps before the run (as the
+            // auto_collect buttons do); `--es lighting dark|dim|bright` labels its manifest.
+            val delayS = intent.getIntExtra("run_delay_s", 0)
+            intent.getStringExtra("lighting")?.let { ExperimentSession.lighting = it }
+            btnStart.postDelayed({ if (delayS > 0) startAfterCountdown(delayS, cmd) else launchRunnerCommand(cmd) }, 1500)
         }
         // Two-phone driving playlist: `--es playlist "prop_c,ae_cust,..."` with optional
         // `--es block_s 120`. The block INDEX derives from the wall clock
@@ -2258,8 +2262,11 @@ class MeasurementActivity : AppCompatActivity() {
             val forced = intent?.getIntExtra("addl_start_cell", -1)?.takeIf { it in 0 until 25 }
             intent?.removeExtra("addl_start_cell")
             val lambda = launchSosLambda ?: 1.0
+            // --ez sos_align_all true (once): track every tile (the 11-26 form), for comparison.
+            val alignAll = intent?.getBooleanExtra("sos_align_all", false) == true
+            intent?.removeExtra("sos_align_all")
             start(cmd) { mc!!.runSos(curve, cap, ::post, ::onFrameWithOffload, startCellOverride = forced,
-                curveFile = curveFile, lambda = lambda, everyFrameSecond = every) }
+                curveFile = curveFile, lambda = lambda, everyFrameSecond = every, alignAll = alignAll) }
             return
         }
         // sense_core (the Check tab's cores button): sense as in the Main tab, with the core record.
