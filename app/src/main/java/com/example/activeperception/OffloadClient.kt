@@ -33,8 +33,9 @@ class OffloadClient(
     private val currentFrame: () -> Int   // live frame id, for staleness
 ) {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(2, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        // 10 s (was 2 s, 2026-11-27): the lab server stalled for seconds and 2 s connects failed.
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         // OkHttp runs at most 5 requests per host by default and queues the rest out of sight;
         // allow as many as the in-flight cap so a request is on the wire when it is logged as sent.
@@ -71,8 +72,8 @@ class OffloadClient(
             .put("regime", regime)
             .put("max_in_flight", maxInFlight)
             .put("jpeg_quality", JPEG_QUALITY)
-            .put("connect_timeout_s", 2)
-            .put("read_timeout_s", 10)
+            .put("connect_timeout_s", 10)
+            .put("read_timeout_s", 20)
             .put("connection_pool_max", 8)
             .put("use", "record only (2026-11-27): the reply never changes the method's output or timing")
             .put("clock", "t_*_ns on SystemClock.elapsedRealtimeNanos, the clock of frames.csv, ticks.jsonl and " +
