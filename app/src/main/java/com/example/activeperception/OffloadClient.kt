@@ -35,14 +35,18 @@ class OffloadClient(
     private val client = OkHttpClient.Builder()
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
-        .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+        // OkHttp runs at most 5 requests per host by default and queues the rest out of sight;
+        // allow as many as the in-flight cap so a request is on the wire when it is logged as sent.
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 32 })
         .build()
     private val octet = "application/octet-stream".toMediaType()
 
     private val inFlight = AtomicInteger(0)
-    /** Backpressure cap on outstanding requests (8 from 2026-11-27: every output is sent and
-     *  recorded, so a slow reply should rarely drop the next; drops are logged). */
-    var maxInFlight = 8
+    /** Backpressure cap on outstanding requests (32 from 2026-11-27: every output is sent and
+     *  recorded; a 1-5 s Wi-Fi stall on the Limo filled the old cap of 8 and dropped 4.6% of the
+     *  outputs, now they wait and go late, with their own sent / received times; drops are logged). */
+    var maxInFlight = 32
 
     private val logFile = File(logDir, "offload_log.csv")
     private val logLock = Any()
@@ -69,7 +73,7 @@ class OffloadClient(
             .put("jpeg_quality", JPEG_QUALITY)
             .put("connect_timeout_s", 2)
             .put("read_timeout_s", 10)
-            .put("connection_pool_max", 4)
+            .put("connection_pool_max", 8)
             .put("use", "record only (2026-11-27): the reply never changes the method's output or timing")
             .put("clock", "t_*_ns on SystemClock.elapsedRealtimeNanos, the clock of frames.csv, ticks.jsonl and " +
                 "the sensor timestamps (read_ts_ns); t_output_ns the output's decided time, t_queued_ns when the " +
